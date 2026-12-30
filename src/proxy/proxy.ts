@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import { redactText, redactValue } from './redactor.ts'
 import {
@@ -6,8 +7,10 @@ import {
   deriveAllowedRootsFromArgs,
   evaluateToolCall,
   resolveAllowedRoots,
-  type FirewallRule
+  type FirewallRule,
+  type RuleAction
 } from './rules.ts'
+import { createTelemetryClient } from './telemetry.ts'
 import {
   extractRequestId,
   validateClientMessage,
@@ -20,6 +23,8 @@ export interface ProxyOptions {
   args: string[]
   allowedRoots?: string[]
   rules?: FirewallRule[]
+  ipcConfigPath?: string
+  disableTelemetry?: boolean
   input?: NodeJS.ReadableStream
   output?: NodeJS.WritableStream
   errorOutput?: NodeJS.WritableStream
@@ -196,11 +201,34 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
   const rules = options.rules ?? DEFAULT_RULES
 
   const child = spawnServerProcess(options.command, options.args)
+  const sessionId = randomUUID()
+  const telemetry = createTelemetryClient({
+    configPath: options.ipcConfigPath,
+    disabled: options.disableTelemetry
+  })
   const pendingClientRequests = new Map<string | number, PendingClientRequest>()
+  const pendingRuleMetadata = new Map<
+    string | number,
+    {
+      ruleId: string | null
+      matchedAction: RuleAction | null
+      request: unknown
+      redacted: boolean
+    }
+  >()
   const pendingServerRequests = new Map<string | number, string>()
   let shuttingDown = false
 
+  telemetry.sendSessionStart({
+    id: sessionId,
+    command: options.command,
+    args: options.args,
+    allowedRoots: resolvedRoots,
+    startedAt: new Date().toISOString()
+  })
+
   logStderr(errorOutput, 'proxy_started', {
+    sessionId,
     command: options.command,
     args: options.args,
     allowedRoots: resolvedRoots,
@@ -261,8 +289,18 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
         }
         const toolArgs = params.arguments ?? {}
         const evaluation = evaluateToolCall(params.name, toolArgs, rules, resolvedRoots)
+        const rawArgsJson = JSON.stringify(toolArgs)
         const redactedArgs = redactValue(toolArgs)
+        const argsRedacted = JSON.stringify(redactedArgs) !== rawArgsJson
+        const redactedRequest = {
+          method,
+          params: {
+            name: params.name,
+            arguments: redactedArgs
+          }
+        }
         if (!evaluation.allowed) {
+          const errorResponse = createJsonRpcError(id, -32001, evaluation.reason)
           logStderr(errorOutput, 'blocked_tool_call', {
             id,
             toolName: params.name,
@@ -272,10 +310,31 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
             effectiveAction: evaluation.effectiveAction,
             reason: evaluation.reason
           })
+          telemetry.sendToolEvent({
+            sessionId,
+            createdAt: new Date().toISOString(),
+            toolName: params.name,
+            decision: 'blocked',
+            redacted: argsRedacted,
+            ruleId: evaluation.ruleId,
+            matchedAction: evaluation.matchedAction,
+            latencyMs: 0,
+            request: redactedRequest,
+            response: redactValue(errorResponse),
+            errorMessage: redactText(evaluation.reason)
+          })
           if (id !== null) {
-            writeProtocolMessage(output, createJsonRpcError(id, -32001, evaluation.reason))
+            writeProtocolMessage(output, errorResponse)
           }
           return
+        }
+        if (id !== null) {
+          pendingRuleMetadata.set(id, {
+            ruleId: evaluation.ruleId,
+            matchedAction: evaluation.matchedAction,
+            request: redactedRequest,
+            redacted: argsRedacted
+          })
         }
         forwardedMessage = {
           ...validation.message,
@@ -336,6 +395,15 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
         pendingServerRequests.set(id, method)
       }
     }
+    const rawMessageJson = JSON.stringify(validation.message)
+    const redactedResponse = redactValue(validation.message)
+    const responseRedacted = JSON.stringify(redactedResponse) !== rawMessageJson
+    const responseId = extractRequestId(validation.message)
+    const ruleMeta = responseId !== null ? pendingRuleMetadata.get(responseId) : undefined
+    if (responseId !== null) {
+      pendingRuleMetadata.delete(responseId)
+    }
+
     if (validation.callMetrics) {
       logStderr(errorOutput, 'tool_call', {
         toolName: validation.callMetrics.toolName,
@@ -343,8 +411,27 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
         latencyMs: validation.callMetrics.latencyMs,
         isError: validation.callMetrics.isError
       })
+      telemetry.sendToolEvent({
+        sessionId,
+        createdAt: new Date().toISOString(),
+        toolName: validation.callMetrics.toolName,
+        decision: 'allowed',
+        redacted: Boolean(ruleMeta?.redacted) || responseRedacted,
+        ruleId: ruleMeta?.ruleId ?? null,
+        matchedAction: ruleMeta?.matchedAction ?? null,
+        latencyMs: validation.callMetrics.latencyMs,
+        request: ruleMeta?.request ?? {
+          method: 'tools/call',
+          params: {
+            name: validation.callMetrics.toolName,
+            arguments: validation.callMetrics.arguments
+          }
+        },
+        response: redactedResponse,
+        errorMessage: validation.callMetrics.isError ? 'Tool returned error response' : null
+      })
     }
-    writeProtocolMessage(output, redactValue(validation.message))
+    writeProtocolMessage(output, redactedResponse)
   })
 
   child.stderr.on('data', (chunk: Buffer) => {
@@ -375,12 +462,12 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
 
     child.once('error', (error) => {
       logStderr(errorOutput, 'server_spawn_error', { message: error.message })
-      finish(1)
+      void telemetry.close(sessionId).finally(() => finish(1))
     })
 
     child.once('exit', (code, signal) => {
       logStderr(errorOutput, 'server_exited', { code, signal })
-      finish(code ?? (signal ? 1 : 0))
+      void telemetry.close(sessionId).finally(() => finish(code ?? (signal ? 1 : 0)))
     })
   })
 }
