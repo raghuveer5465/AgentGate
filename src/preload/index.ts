@@ -1,22 +1,46 @@
-import { contextBridge } from 'electron'
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
+import {
+  IPC_CHANNELS,
+  type AgentGateBridge,
+  type PolicyRuleRecord,
+  type SessionRecord,
+  type ToolEventFilter,
+  type ToolEventRecord,
+  type UpsertPolicyRuleInput
+} from '../shared/types'
 
-// Custom APIs for renderer
-const api = {}
+function subscribe<T>(channel: string, listener: (payload: T) => void): () => void {
+  const handler = (_event: IpcRendererEvent, payload: T): void => {
+    listener(payload)
+  }
+  ipcRenderer.on(channel, handler)
+  return () => {
+    ipcRenderer.removeListener(channel, handler)
+  }
+}
 
-// Use `contextBridge` APIs to expose Electron APIs to
-// renderer only if context isolation is enabled, otherwise
-// just add to the DOM global.
+const agentgateApi: AgentGateBridge = {
+  listSessions: (limit?: number): Promise<SessionRecord[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIST_SESSIONS, limit),
+  listEvents: (filter?: ToolEventFilter): Promise<ToolEventRecord[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIST_EVENTS, filter),
+  listRules: (): Promise<PolicyRuleRecord[]> => ipcRenderer.invoke(IPC_CHANNELS.LIST_RULES),
+  upsertRule: (input: UpsertPolicyRuleInput): Promise<PolicyRuleRecord> =>
+    ipcRenderer.invoke(IPC_CHANNELS.UPSERT_RULE, input),
+  deleteRule: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.DELETE_RULE, id),
+  getConnectionCount: (): Promise<number> => ipcRenderer.invoke(IPC_CHANNELS.GET_CONNECTION_COUNT),
+  onToolEvent: (listener) => subscribe<ToolEventRecord>(IPC_CHANNELS.ON_TOOL_EVENT, listener),
+  onSessionChange: (listener) => subscribe<SessionRecord>(IPC_CHANNELS.ON_SESSION_CHANGE, listener),
+  onSessionEnded: (listener) => subscribe<string>(IPC_CHANNELS.ON_SESSION_ENDED, listener),
+  onConnectionCount: (listener) => subscribe<number>(IPC_CHANNELS.ON_CONNECTION_COUNT, listener)
+}
+
 if (process.contextIsolated) {
   try {
     contextBridge.exposeInMainWorld('electron', electronAPI)
-    contextBridge.exposeInMainWorld('api', api)
+    contextBridge.exposeInMainWorld('agentgate', agentgateApi)
   } catch (error) {
     console.error(error)
   }
-} else {
-  // @ts-ignore (define in dts)
-  window.electron = electronAPI
-  // @ts-ignore (define in dts)
-  window.api = api
 }

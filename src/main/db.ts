@@ -2,19 +2,26 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { redactText, redactValue } from '../proxy/redactor'
+import type {
+  EventDecision,
+  PolicyRuleRecord,
+  RuleAction,
+  SessionRecord,
+  SessionStatus,
+  ToolEventFilter,
+  ToolEventRecord,
+  UpsertPolicyRuleInput
+} from '../shared/types'
 
-export type SessionStatus = 'active' | 'ended'
-export type EventDecision = 'allowed' | 'blocked'
-export type RuleAction = 'allow' | 'ask' | 'block'
-
-export interface SessionRecord {
-  id: string
-  command: string
-  args: string[]
-  allowedRoots: string[]
-  status: SessionStatus
-  startedAt: string
-  endedAt: string | null
+export type {
+  EventDecision,
+  PolicyRuleRecord,
+  RuleAction,
+  SessionRecord,
+  SessionStatus,
+  ToolEventFilter,
+  ToolEventRecord,
+  UpsertPolicyRuleInput
 }
 
 export interface CreateSessionInput {
@@ -23,21 +30,6 @@ export interface CreateSessionInput {
   args: string[]
   allowedRoots: string[]
   startedAt?: string
-}
-
-export interface ToolEventRecord {
-  id: number
-  sessionId: string
-  createdAt: string
-  toolName: string
-  decision: EventDecision
-  redacted: boolean
-  ruleId: string | null
-  matchedAction: RuleAction | null
-  latencyMs: number
-  request: unknown
-  response: unknown
-  errorMessage: string | null
 }
 
 export interface CreateToolEventInput {
@@ -52,34 +44,6 @@ export interface CreateToolEventInput {
   request: unknown
   response: unknown
   errorMessage?: string | null
-}
-
-export interface ToolEventFilter {
-  sessionId?: string
-  decision?: EventDecision
-  redactedOnly?: boolean
-  search?: string
-  limit?: number
-}
-
-export interface PolicyRuleRecord {
-  id: string
-  action: RuleAction
-  toolName: string | null
-  argumentRegex: string | null
-  pathRegex: string | null
-  enabled: boolean
-  createdAt: string
-  updatedAt: string
-}
-
-export interface UpsertPolicyRuleInput {
-  id: string
-  action: RuleAction
-  toolName?: string | null
-  argumentRegex?: string | null
-  pathRegex?: string | null
-  enabled?: boolean
 }
 
 interface SessionRow {

@@ -17,7 +17,8 @@ function getTestEndpoint(name: string): string {
 
 function runProxySession(
   ipcConfigPath: string,
-  requests: unknown[]
+  requests: Array<Record<string, unknown>>,
+  expectedResponseIds: number[]
 ): Promise<{ exitCode: number | null; stdoutLines: string[] }> {
   return new Promise((resolve) => {
     const sandboxDir = path.resolve('sandbox')
@@ -46,15 +47,38 @@ function runProxySession(
     )
 
     const stdoutLines: string[] = []
+    const seenIds = new Set<number>()
     let stdoutBuf = ''
+    let settledInput = false
+
+    const maybeCloseInput = (): void => {
+      if (settledInput) {
+        return
+      }
+      if (expectedResponseIds.every((id) => seenIds.has(id))) {
+        settledInput = true
+        proxy.stdin.end()
+      }
+    }
+
     proxy.stdout.setEncoding('utf8')
     proxy.stdout.on('data', (chunk: string) => {
       stdoutBuf += chunk
       const parts = stdoutBuf.split('\n')
       stdoutBuf = parts.pop() ?? ''
       for (const part of parts) {
-        if (part.trim().length > 0) {
-          stdoutLines.push(part.trim())
+        const trimmed = part.trim()
+        if (trimmed.length > 0) {
+          stdoutLines.push(trimmed)
+          try {
+            const parsed = JSON.parse(trimmed) as { id?: number }
+            if (typeof parsed.id === 'number') {
+              seenIds.add(parsed.id)
+              maybeCloseInput()
+            }
+          } catch {
+            continue
+          }
         }
       }
     })
@@ -62,10 +86,15 @@ function runProxySession(
     ;(async () => {
       for (const msg of requests) {
         proxy.stdin.write(JSON.stringify(msg) + '\n')
-        await new Promise((r) => setTimeout(r, 90))
+        await new Promise((r) => setTimeout(r, 50))
       }
-      await new Promise((r) => setTimeout(r, 300))
-      proxy.stdin.end()
+      maybeCloseInput()
+      setTimeout(() => {
+        if (!settledInput) {
+          settledInput = true
+          proxy.stdin.end()
+        }
+      }, 5000).unref()
     })()
 
     proxy.once('exit', (exitCode) => {
@@ -102,22 +131,29 @@ describe('proxy telemetry integration', () => {
       readFileSync(path.resolve('samples', 'initialize.request.json'), 'utf8')
     )
 
-    const result = await runProxySession(missingConfig, [
-      initReq,
-      { jsonrpc: '2.0', method: 'notifications/initialized' },
-      {
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: { name: 'read_text_file', arguments: { path: path.join(sandboxDir, 'notes.txt') } }
-      },
-      {
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: { name: 'read_text_file', arguments: { path: path.join(sandboxDir, '.env') } }
-      }
-    ])
+    const result = await runProxySession(
+      missingConfig,
+      [
+        initReq,
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'read_text_file',
+            arguments: { path: path.join(sandboxDir, 'notes.txt') }
+          }
+        },
+        {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'read_text_file', arguments: { path: path.join(sandboxDir, '.env') } }
+        }
+      ],
+      [1, 2, 3]
+    )
 
     expect(result.exitCode).toBe(0)
     const parsed = result.stdoutLines.map(
@@ -136,17 +172,21 @@ describe('proxy telemetry integration', () => {
       readFileSync(path.resolve('samples', 'tools-call-read-config.request.json'), 'utf8')
     )
 
-    const result = await runProxySession(server.configPath, [
-      initReq,
-      { jsonrpc: '2.0', method: 'notifications/initialized' },
-      configReq,
-      {
-        jsonrpc: '2.0',
-        id: 9,
-        method: 'tools/call',
-        params: { name: 'read_text_file', arguments: { path: path.join(sandboxDir, '.env') } }
-      }
-    ])
+    const result = await runProxySession(
+      server.configPath,
+      [
+        initReq,
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        configReq,
+        {
+          jsonrpc: '2.0',
+          id: 9,
+          method: 'tools/call',
+          params: { name: 'read_text_file', arguments: { path: path.join(sandboxDir, '.env') } }
+        }
+      ],
+      [1, 5, 9]
+    )
 
     expect(result.exitCode).toBe(0)
 

@@ -3,16 +3,73 @@ import { join } from 'path'
 import type { DatabaseSync } from 'node:sqlite'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
-import { openDatabase } from './db'
+import { IPC_CHANNELS, type ToolEventFilter, type UpsertPolicyRuleInput } from '../shared/types'
+import {
+  deletePolicyRule,
+  listPolicyRules,
+  listSessions,
+  listToolEvents,
+  openDatabase,
+  upsertPolicyRule
+} from './db'
 import { startTelemetryServer, type TelemetryServerHandle } from './ipcServer'
 
 let database: DatabaseSync | null = null
 let telemetryServer: TelemetryServerHandle | null = null
 
+function broadcastToRenderers(channel: string, payload: unknown): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send(channel, payload)
+    }
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle(IPC_CHANNELS.LIST_SESSIONS, (_event, limit?: number) => {
+    if (!database) {
+      return []
+    }
+    return listSessions(database, limit)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.LIST_EVENTS, (_event, filter?: ToolEventFilter) => {
+    if (!database) {
+      return []
+    }
+    return listToolEvents(database, filter)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.LIST_RULES, () => {
+    if (!database) {
+      return []
+    }
+    return listPolicyRules(database)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.UPSERT_RULE, (_event, input: UpsertPolicyRuleInput) => {
+    if (!database) {
+      throw new Error('Database is not initialized')
+    }
+    return upsertPolicyRule(database, input)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.DELETE_RULE, (_event, id: string) => {
+    if (!database) {
+      return false
+    }
+    return deletePolicyRule(database, id)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.GET_CONNECTION_COUNT, () => {
+    return telemetryServer?.getConnectedCount() ?? 0
+  })
+}
+
 function createWindow(): void {
   const mainWindow = new BrowserWindow({
-    width: 1120,
-    height: 740,
+    width: 1180,
+    height: 760,
     show: false,
     autoHideMenuBar: true,
     ...(process.platform === 'linux' ? { icon } : {}),
@@ -43,13 +100,19 @@ function createWindow(): void {
 app.whenReady().then(async () => {
   electronApp.setAppUserModelId('com.agentgate.app')
   database = openDatabase(join(app.getPath('userData'), 'agentgate.db'))
-  telemetryServer = await startTelemetryServer(database)
+  telemetryServer = await startTelemetryServer(database, {
+    onToolEvent: (event) => broadcastToRenderers(IPC_CHANNELS.ON_TOOL_EVENT, event),
+    onSessionChange: (session) => broadcastToRenderers(IPC_CHANNELS.ON_SESSION_CHANGE, session),
+    onSessionEnded: (sessionId) => broadcastToRenderers(IPC_CHANNELS.ON_SESSION_ENDED, sessionId),
+    onConnectionCountChange: (count) =>
+      broadcastToRenderers(IPC_CHANNELS.ON_CONNECTION_COUNT, count)
+  })
+
+  registerIpcHandlers()
 
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
   })
-
-  ipcMain.on('ping', () => console.log('pong'))
 
   createWindow()
 
