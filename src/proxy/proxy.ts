@@ -1,9 +1,25 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { basename } from 'node:path'
+import { redactText, redactValue } from './redactor.ts'
+import {
+  DEFAULT_RULES,
+  deriveAllowedRootsFromArgs,
+  evaluateToolCall,
+  resolveAllowedRoots,
+  type FirewallRule
+} from './rules.ts'
+import {
+  extractRequestId,
+  validateClientMessage,
+  validateServerMessage,
+  type PendingClientRequest
+} from './validator.ts'
 
 export interface ProxyOptions {
   command: string
   args: string[]
+  allowedRoots?: string[]
+  rules?: FirewallRule[]
   input?: NodeJS.ReadableStream
   output?: NodeJS.WritableStream
   errorOutput?: NodeJS.WritableStream
@@ -16,8 +32,9 @@ export function logStderr(
   event: string,
   details?: Record<string, unknown>
 ): void {
-  const entry = details
-    ? { time: new Date().toISOString(), event, ...details }
+  const safeDetails = details ? redactValue(details) : undefined
+  const entry = safeDetails
+    ? { time: new Date().toISOString(), event, ...safeDetails }
     : { time: new Date().toISOString(), event }
   errorOutput.write(JSON.stringify(entry) + '\n')
 }
@@ -172,13 +189,21 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
   const input = options.input ?? process.stdin
   const output = options.output ?? process.stdout
   const errorOutput = options.errorOutput ?? process.stderr
+  const resolvedRoots =
+    options.allowedRoots !== undefined
+      ? resolveAllowedRoots(options.allowedRoots)
+      : deriveAllowedRootsFromArgs(options.args)
+  const rules = options.rules ?? DEFAULT_RULES
 
   const child = spawnServerProcess(options.command, options.args)
+  const pendingClientRequests = new Map<string | number, PendingClientRequest>()
+  const pendingServerRequests = new Map<string | number, string>()
   let shuttingDown = false
 
   logStderr(errorOutput, 'proxy_started', {
     command: options.command,
     args: options.args,
+    allowedRoots: resolvedRoots,
     pid: child.pid
   })
 
@@ -210,8 +235,80 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
       )
       return
     }
+    const validation = validateClientMessage(message, pendingServerRequests)
+    if (!validation.ok) {
+      logStderr(errorOutput, 'blocked_invalid_client_message', {
+        id: validation.id,
+        code: validation.code,
+        reason: validation.reason
+      })
+      if (validation.id !== null) {
+        writeProtocolMessage(
+          output,
+          createJsonRpcError(validation.id, validation.code, validation.reason)
+        )
+      }
+      return
+    }
+    if (validation.kind === 'request') {
+      const id = extractRequestId(validation.message)
+      const method = validation.message.method as string
+      let forwardedMessage: Record<string, unknown>
+      if (method === 'tools/call') {
+        const params = validation.message.params as {
+          name: string
+          arguments?: Record<string, unknown>
+        }
+        const toolArgs = params.arguments ?? {}
+        const evaluation = evaluateToolCall(params.name, toolArgs, rules, resolvedRoots)
+        const redactedArgs = redactValue(toolArgs)
+        if (!evaluation.allowed) {
+          logStderr(errorOutput, 'blocked_tool_call', {
+            id,
+            toolName: params.name,
+            arguments: redactedArgs,
+            ruleId: evaluation.ruleId,
+            matchedAction: evaluation.matchedAction,
+            effectiveAction: evaluation.effectiveAction,
+            reason: evaluation.reason
+          })
+          if (id !== null) {
+            writeProtocolMessage(output, createJsonRpcError(id, -32001, evaluation.reason))
+          }
+          return
+        }
+        forwardedMessage = {
+          ...validation.message,
+          params: {
+            ...params,
+            arguments: redactedArgs
+          }
+        }
+      } else {
+        forwardedMessage = redactValue(validation.message)
+      }
+      if (id !== null) {
+        const pending: PendingClientRequest = {
+          method,
+          startedAtMs: performance.now()
+        }
+        if (method === 'tools/call') {
+          const params = forwardedMessage.params as {
+            name: string
+            arguments?: Record<string, unknown>
+          }
+          pending.toolName = params.name
+          pending.arguments = params.arguments ?? {}
+        }
+        pendingClientRequests.set(id, pending)
+      }
+      if (child.stdin.writable) {
+        child.stdin.write(JSON.stringify(forwardedMessage) + '\n')
+      }
+      return
+    }
     if (child.stdin.writable) {
-      child.stdin.write(JSON.stringify(message) + '\n')
+      child.stdin.write(JSON.stringify(redactValue(validation.message)) + '\n')
     }
   })
 
@@ -221,11 +318,37 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
       logStderr(errorOutput, 'blocked_unreadable_server_output')
       return
     }
-    writeProtocolMessage(output, message)
+    const validation = validateServerMessage(message, pendingClientRequests)
+    if (!validation.ok) {
+      logStderr(errorOutput, 'blocked_invalid_server_message', {
+        id: validation.id,
+        reason: validation.reason
+      })
+      if (validation.id !== null) {
+        writeProtocolMessage(output, createJsonRpcError(validation.id, -32603, validation.reason))
+      }
+      return
+    }
+    if (validation.kind === 'request') {
+      const id = extractRequestId(validation.message)
+      const method = validation.message.method as string
+      if (id !== null) {
+        pendingServerRequests.set(id, method)
+      }
+    }
+    if (validation.callMetrics) {
+      logStderr(errorOutput, 'tool_call', {
+        toolName: validation.callMetrics.toolName,
+        arguments: validation.callMetrics.arguments,
+        latencyMs: validation.callMetrics.latencyMs,
+        isError: validation.callMetrics.isError
+      })
+    }
+    writeProtocolMessage(output, redactValue(validation.message))
   })
 
   child.stderr.on('data', (chunk: Buffer) => {
-    errorOutput.write(chunk)
+    errorOutput.write(redactText(chunk.toString('utf8')))
   })
 
   input.on('end', () => {

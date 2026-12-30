@@ -4,18 +4,35 @@ import { logStderr, startStdioProxy } from './proxy.ts'
 export interface ParsedCliArgs {
   command: string
   args: string[]
+  allowedRoots?: string[]
 }
 
 export function parseProxyCliArgs(argv: string[]): ParsedCliArgs | null {
-  const cleaned = argv[0] === '--' ? argv.slice(1) : argv
-  if (cleaned.length === 0) {
+  const allowedRoots: string[] = []
+  let index = 0
+  while (index < argv.length) {
+    const token = argv[index]
+    if (token === '--') {
+      index += 1
+      break
+    }
+    if (token === '--root' && index + 1 < argv.length) {
+      allowedRoots.push(argv[index + 1])
+      index += 2
+      continue
+    }
+    break
+  }
+
+  const remaining = argv.slice(index)
+  if (remaining.length === 0) {
     return null
   }
-  const [command, ...args] = cleaned
+  const [command, ...args] = remaining
   if (!command) {
     return null
   }
-  return { command, args }
+  return allowedRoots.length > 0 ? { command, args, allowedRoots } : { command, args }
 }
 
 export async function runCli(argv: string[] = process.argv.slice(2)): Promise<number> {

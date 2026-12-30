@@ -1,1 +1,1 @@
-console.log("hello from the sandbox");
+console.log('hello from the sandbox')
