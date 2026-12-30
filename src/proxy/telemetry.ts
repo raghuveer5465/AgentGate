@@ -47,9 +47,7 @@ export function readTelemetryConfig(configPath?: string): TelemetryConfig | null
   }
 
   const targetPath =
-    configPath ??
-    process.env.AGENTGATE_IPC_CONFIG ??
-    path.join(homedir(), '.agentgate', 'ipc.json')
+    configPath ?? process.env.AGENTGATE_IPC_CONFIG ?? path.join(homedir(), '.agentgate', 'ipc.json')
 
   try {
     const raw = JSON.parse(readFileSync(targetPath, 'utf8')) as Partial<TelemetryConfig>
@@ -62,10 +60,12 @@ export function readTelemetryConfig(configPath?: string): TelemetryConfig | null
   }
 }
 
-export function createTelemetryClient(options: {
-  configPath?: string
-  disabled?: boolean
-} = {}): TelemetryClient {
+export function createTelemetryClient(
+  options: {
+    configPath?: string
+    disabled?: boolean
+  } = {}
+): TelemetryClient {
   if (options.disabled) {
     return {
       sendSessionStart: () => {},

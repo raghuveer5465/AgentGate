@@ -379,6 +379,9 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
     }
     const validation = validateServerMessage(message, pendingClientRequests)
     if (!validation.ok) {
+      if (validation.id !== null) {
+        pendingRuleMetadata.delete(validation.id)
+      }
       logStderr(errorOutput, 'blocked_invalid_server_message', {
         id: validation.id,
         reason: validation.reason

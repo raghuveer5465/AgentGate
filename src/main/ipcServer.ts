@@ -77,7 +77,9 @@ function handleAuthenticatedMessage(
     const input: CreateSessionInput = {
       id: raw.id,
       command: raw.command,
-      args: Array.isArray(raw.args) ? raw.args.filter((v): v is string => typeof v === 'string') : [],
+      args: Array.isArray(raw.args)
+        ? raw.args.filter((v): v is string => typeof v === 'string')
+        : [],
       allowedRoots: Array.isArray(raw.allowedRoots)
         ? raw.allowedRoots.filter((v): v is string => typeof v === 'string')
         : [],
@@ -206,7 +208,11 @@ export async function startTelemetryServer(
         }
 
         if (!authenticated) {
-          if (parsed.type !== 'auth' || typeof parsed.token !== 'string' || !tokensMatch(parsed.token, token)) {
+          if (
+            parsed.type !== 'auth' ||
+            typeof parsed.token !== 'string' ||
+            !tokensMatch(parsed.token, token)
+          ) {
             options.onUnauthorized?.()
             socket.destroy()
             return
@@ -253,7 +259,9 @@ export async function startTelemetryServer(
 
     try {
       if (existsSync(configPath)) {
-        const existing = JSON.parse(readFileSync(configPath, 'utf8')) as Partial<IpcConnectionConfig>
+        const existing = JSON.parse(
+          readFileSync(configPath, 'utf8')
+        ) as Partial<IpcConnectionConfig>
         if (existing.pid === process.pid) {
           rmSync(configPath, { force: true })
         }
