@@ -1,0 +1,15 @@
+{
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "AgentGate sandbox workspace notes.\nThis file is safe for the agent to read.\n"
+      }
+    ],
+    "structuredContent": {
+      "content": "AgentGate sandbox workspace notes.\nThis file is safe for the agent to read.\n"
+    }
+  },
+  "jsonrpc": "2.0",
+  "id": 4
+}

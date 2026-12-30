@@ -1,0 +1,26 @@
+{
+  "result": {
+    "supportedVersions": [
+      "2026-07-28"
+    ],
+    "capabilities": {
+      "tools": {
+        "listChanged": true
+      },
+      "resources": {
+        "listChanged": true
+      }
+    },
+    "resultType": "complete",
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "secure-filesystem-server",
+        "version": "2.6.0"
+      }
+    }
+  },
+  "jsonrpc": "2.0",
+  "id": 1
+}

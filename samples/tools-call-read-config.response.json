@@ -1,0 +1,15 @@
+{
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"serviceName\": \"agentgate-demo\",\n  \"environment\": \"sandbox\",\n  \"apiKey\": \"sk-demo-fake99887766554433221100\"\n}\n"
+      }
+    ],
+    "structuredContent": {
+      "content": "{\n  \"serviceName\": \"agentgate-demo\",\n  \"environment\": \"sandbox\",\n  \"apiKey\": \"sk-demo-fake99887766554433221100\"\n}\n"
+    }
+  },
+  "jsonrpc": "2.0",
+  "id": 5
+}

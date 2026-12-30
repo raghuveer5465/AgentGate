@@ -1,0 +1,15 @@
+{
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "[FILE] .env\n[FILE] config.json\n[DIR] docs\n[FILE] notes.txt"
+      }
+    ],
+    "structuredContent": {
+      "content": "[FILE] .env\n[FILE] config.json\n[DIR] docs\n[FILE] notes.txt"
+    }
+  },
+  "jsonrpc": "2.0",
+  "id": 3
+}

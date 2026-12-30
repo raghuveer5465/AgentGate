@@ -1,0 +1,2 @@
+AgentGate sandbox workspace notes.
+This file is safe for the agent to read.
