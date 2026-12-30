@@ -1,6 +1,6 @@
 {
   "extends": "@electron-toolkit/tsconfig/tsconfig.node.json",
-  "include": ["src/proxy/**/*"],
+  "include": ["src/proxy/**/*", "scripts/**/*"],
   "compilerOptions": {
     "noEmit": true,
     "allowImportingTsExtensions": true,

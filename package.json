@@ -13,6 +13,7 @@
     "typecheck:proxy": "tsc --noEmit -p tsconfig.proxy.json",
     "typecheck": "npm run typecheck:node && npm run typecheck:web && npm run typecheck:proxy",
     "test": "vitest run",
+    "stress": "node scripts/stress-proxy.ts",
     "proxy": "node src/proxy/cli.ts",
     "start": "electron-vite preview",
     "dev": "electron-vite dev",

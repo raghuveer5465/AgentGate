@@ -5,7 +5,13 @@ import type {
   SessionRecord,
   ToolEventRecord
 } from '../../../../shared/types'
-import { filterEvents, useAgentGateStore } from '../useAgentGateStore'
+import {
+  buildHighlightedJsonLines,
+  countEventsByFilter,
+  filterEvents,
+  formatLatency,
+  useAgentGateStore
+} from '../useAgentGateStore'
 
 function createMockBridge(): {
   bridge: AgentGateBridge
@@ -189,5 +195,48 @@ describe('useAgentGateStore', () => {
     expect(filterEvents(sampleEvents, 'redacted', '', null)).toHaveLength(1)
     expect(filterEvents(sampleEvents, 'all', 'config.json', null)).toHaveLength(1)
     expect(filterEvents(sampleEvents, 'all', '', 's2')).toHaveLength(1)
+
+    expect(countEventsByFilter(sampleEvents, null)).toEqual({
+      all: 2,
+      allowed: 1,
+      blocked: 1,
+      redacted: 1
+    })
+    expect(countEventsByFilter(sampleEvents, 's1')).toEqual({
+      all: 1,
+      allowed: 1,
+      blocked: 0,
+      redacted: 1
+    })
+    expect(formatLatency(12.34)).toBe('12.3 ms')
+  })
+
+  it('highlights redacted JSON lines and tokens without mutating unredacted lines', () => {
+    const lines = buildHighlightedJsonLines({
+      serviceName: 'agentgate-demo',
+      apiKey: '[REDACTED]',
+      note: 'prefix [REDACTED] suffix'
+    })
+
+    const serviceLine = lines.find((line) =>
+      line.segments.some((segment) => segment.text.includes('serviceName'))
+    )
+    expect(serviceLine?.hasRedaction).toBe(false)
+
+    const apiKeyLine = lines.find((line) =>
+      line.segments.some((segment) => segment.text.includes('apiKey'))
+    )
+    expect(apiKeyLine?.hasRedaction).toBe(true)
+    expect(apiKeyLine?.segments.some((segment) => segment.redacted)).toBe(true)
+
+    const noteLine = lines.find((line) =>
+      line.segments.some((segment) => segment.text.includes('prefix'))
+    )
+    expect(noteLine?.hasRedaction).toBe(true)
+    expect(noteLine?.segments).toEqual([
+      { text: '  "note": "prefix ', redacted: false },
+      { text: '[REDACTED]', redacted: true },
+      { text: ' suffix"', redacted: false }
+    ])
   })
 })

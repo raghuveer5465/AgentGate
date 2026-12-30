@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { DatabaseSync } from 'node:sqlite'
 import { listSessions, listToolEvents, openDatabase } from '../../main/db.ts'
 import { startTelemetryServer, type TelemetryServerHandle } from '../../main/ipcServer.ts'
+import { runRapidProxyStress } from '../../../scripts/stress-proxy.ts'
 
 function getTestEndpoint(name: string): string {
   const unique = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
@@ -204,4 +205,43 @@ describe('proxy telemetry integration', () => {
     expect(allowedEvent?.redacted).toBe(true)
     expect(JSON.stringify(allowedEvent?.response)).not.toContain('sk-demo-')
   }, 15000)
+
+  it('captures all 30 rapid calls without loss and preserves history across restart', async () => {
+    const dbPath = path.join(tempDir, 'agentgate.db')
+    const summary = await runRapidProxyStress({
+      count: 30,
+      ipcConfigPath: server.configPath
+    })
+
+    expect(summary.exitCode).toBe(0)
+    expect(summary.totalSent).toBe(30)
+    expect(summary.totalReceived).toBe(30)
+    expect(summary.allowed).toBe(18)
+    expect(summary.blocked).toBe(12)
+    expect(summary.redacted).toBe(6)
+    expect(summary.rawSecretsLeaked).toBe(0)
+
+    await server.close()
+    db.close()
+
+    db = openDatabase(dbPath)
+    server = await startTelemetryServer(db, {
+      endpoint: getTestEndpoint('restart'),
+      configPath: path.join(tempDir, 'ipc.json')
+    })
+
+    const sessionsAfterRestart = listSessions(db)
+    expect(sessionsAfterRestart).toHaveLength(1)
+    expect(sessionsAfterRestart[0].status).toBe('ended')
+
+    const eventsAfterRestart = listToolEvents(db, {
+      sessionId: sessionsAfterRestart[0].id,
+      limit: 100
+    })
+    expect(eventsAfterRestart).toHaveLength(30)
+    expect(eventsAfterRestart.filter((event) => event.decision === 'allowed')).toHaveLength(18)
+    expect(eventsAfterRestart.filter((event) => event.decision === 'blocked')).toHaveLength(12)
+    expect(eventsAfterRestart.filter((event) => event.redacted)).toHaveLength(6)
+    expect(JSON.stringify(eventsAfterRestart)).not.toContain('sk-demo-')
+  }, 20000)
 })

@@ -1,4 +1,6 @@
 import { useEffect } from 'react'
+import { EventDetailPanel } from './components/EventDetailPanel'
+import { LiveFeed } from './components/LiveFeed'
 import { Sidebar } from './components/Sidebar'
 import { TopBar } from './components/TopBar'
 import { useAgentGateStore } from './store/useAgentGateStore'
@@ -73,7 +75,6 @@ function PlaceholderSection({
 
 function App(): React.JSX.Element {
   const activeSection = useAgentGateStore((state) => state.activeSection)
-  const eventsCount = useAgentGateStore((state) => state.events.length)
   const loadInitialData = useAgentGateStore((state) => state.loadInitialData)
   const subscribeToUpdates = useAgentGateStore((state) => state.subscribeToUpdates)
 
@@ -88,10 +89,10 @@ function App(): React.JSX.Element {
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar />
         {activeSection === 'live' && (
-          <PlaceholderSection
-            title="Live Monitor"
-            description={`${eventsCount} recorded tool events loaded. Feed and inspector are added next.`}
-          />
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            <LiveFeed />
+            <EventDetailPanel />
+          </div>
         )}
         {activeSection === 'rules' && <RulesSection />}
         {activeSection === 'replay' && (

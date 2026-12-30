@@ -82,6 +82,80 @@ export function filterEvents(
   })
 }
 
+export function formatEventTime(isoTimestamp: string): string {
+  const date = new Date(isoTimestamp)
+  if (Number.isNaN(date.getTime())) {
+    return isoTimestamp
+  }
+  return date.toLocaleTimeString([], {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    fractionalSecondDigits: 3
+  })
+}
+
+export function formatLatency(latencyMs: number): string {
+  return `${latencyMs.toFixed(1)} ms`
+}
+
+export function countEventsByFilter(
+  events: ToolEventRecord[],
+  selectedSessionId: string | null
+): Record<EventFilterMode, number> {
+  const scoped = selectedSessionId
+    ? events.filter((event) => event.sessionId === selectedSessionId)
+    : events
+  return {
+    all: scoped.length,
+    allowed: scoped.filter((event) => event.decision === 'allowed').length,
+    blocked: scoped.filter((event) => event.decision === 'blocked').length,
+    redacted: scoped.filter((event) => event.redacted).length
+  }
+}
+
+export interface HighlightedJsonSegment {
+  text: string
+  redacted: boolean
+}
+
+export interface HighlightedJsonLine {
+  lineNumber: number
+  hasRedaction: boolean
+  segments: HighlightedJsonSegment[]
+}
+
+const REDACTED_TOKEN = '[REDACTED]'
+
+export function buildHighlightedJsonLines(value: unknown): HighlightedJsonLine[] {
+  const formatted = JSON.stringify(value ?? null, null, 2) ?? 'null'
+  return formatted.split('\n').map((line, index) => {
+    if (!line.includes(REDACTED_TOKEN)) {
+      return {
+        lineNumber: index + 1,
+        hasRedaction: false,
+        segments: [{ text: line, redacted: false }]
+      }
+    }
+    const parts = line.split(REDACTED_TOKEN)
+    const segments: HighlightedJsonSegment[] = []
+    parts.forEach((part, partIndex) => {
+      if (part.length > 0) {
+        segments.push({ text: part, redacted: false })
+      }
+      if (partIndex < parts.length - 1) {
+        segments.push({ text: REDACTED_TOKEN, redacted: true })
+      }
+    })
+    return {
+      lineNumber: index + 1,
+      hasRedaction: true,
+      segments
+    }
+  })
+}
+
 export const useAgentGateStore = create<AgentGateState>((set, get) => ({
   activeSection: 'live',
   sessions: [],
