@@ -12,6 +12,7 @@
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck:proxy": "tsc --noEmit -p tsconfig.proxy.json",
     "typecheck": "npm run typecheck:node && npm run typecheck:web && npm run typecheck:proxy",
+    "test": "vitest run",
     "proxy": "node src/proxy/cli.ts",
     "start": "electron-vite preview",
     "dev": "electron-vite dev",
