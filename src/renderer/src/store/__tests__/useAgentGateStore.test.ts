@@ -63,6 +63,7 @@ function createMockBridge(): {
     argumentRegex: null,
     pathRegex: '\\.env$',
     enabled: true,
+    sortOrder: 0,
     createdAt: '2026-12-30T09:00:00.000Z',
     updatedAt: '2026-12-30T09:00:00.000Z'
   }
@@ -73,7 +74,9 @@ function createMockBridge(): {
     listRules: vi.fn(async () => [initialRule]),
     upsertRule: vi.fn(async () => initialRule),
     deleteRule: vi.fn(async () => true),
+    reorderRules: vi.fn(async () => [initialRule]),
     getConnectionCount: vi.fn(async () => 1),
+    copyMcpConfig: vi.fn(async () => '{}'),
     listPendingApprovals: vi.fn(async () => []),
     submitApprovalDecision: vi.fn(async () => true),
     onToolEvent: (listener) => {
@@ -313,6 +316,17 @@ describe('useAgentGateStore', () => {
 
     mock.emitApprovalResolved('app-2')
     expect(useAgentGateStore.getState().pendingApprovals).toHaveLength(0)
+
+    await useAgentGateStore
+      .getState()
+      .upsertRule({ id: 'block-env-path', action: 'block', enabled: true }, mock.bridge)
+    expect(mock.bridge.upsertRule).toHaveBeenCalledTimes(1)
+
+    await useAgentGateStore.getState().reorderRules(['block-env-path'], mock.bridge)
+    expect(mock.bridge.reorderRules).toHaveBeenCalledWith(['block-env-path'])
+
+    await useAgentGateStore.getState().deleteRule('block-env-path', mock.bridge)
+    expect(mock.bridge.deleteRule).toHaveBeenCalledWith('block-env-path')
 
     unsubscribe()
   })

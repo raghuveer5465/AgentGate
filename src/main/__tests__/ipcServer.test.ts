@@ -37,6 +37,11 @@ describe('authenticated telemetry IPC server', () => {
 
   it('rejects unauthenticated senders and stores nothing', async () => {
     const socket = connect(server.endpoint)
+    const receivedLines: string[] = []
+    socket.setEncoding('utf8')
+    socket.on('data', (chunk: string) => {
+      receivedLines.push(...chunk.split('\n').filter((line) => line.trim().length > 0))
+    })
     await new Promise<void>((resolve) => socket.once('connect', () => resolve()))
 
     socket.write(JSON.stringify({ type: 'auth', token: 'wrong-token' }) + '\n')
@@ -68,6 +73,11 @@ describe('authenticated telemetry IPC server', () => {
 
   it('rejects messages sent before an auth frame', async () => {
     const socket = connect(server.endpoint)
+    const receivedLines: string[] = []
+    socket.setEncoding('utf8')
+    socket.on('data', (chunk: string) => {
+      receivedLines.push(...chunk.split('\n').filter((line) => line.trim().length > 0))
+    })
     await new Promise<void>((resolve) => socket.once('connect', () => resolve()))
 
     socket.write(
@@ -98,6 +108,11 @@ describe('authenticated telemetry IPC server', () => {
     })
 
     const socket = connect(server.endpoint)
+    const receivedLines: string[] = []
+    socket.setEncoding('utf8')
+    socket.on('data', (chunk: string) => {
+      receivedLines.push(...chunk.split('\n').filter((line) => line.trim().length > 0))
+    })
     await new Promise<void>((resolve) => socket.once('connect', () => resolve()))
 
     socket.write(JSON.stringify({ type: 'auth', token: server.token }) + '\n')
@@ -142,5 +157,6 @@ describe('authenticated telemetry IPC server', () => {
     expect(JSON.stringify(events[0].response)).not.toContain('supersecrettokenvalue')
     expect(counts).toContain(1)
     expect(counts.at(-1)).toBe(0)
+    expect(receivedLines.some((line) => JSON.parse(line).type === 'rules_sync')).toBe(true)
   })
 })

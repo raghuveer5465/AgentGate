@@ -10,7 +10,7 @@ function JsonViewer({ title, value }: { title: string; value: unknown }): React.
   const redactedLineCount = lines.filter((line) => line.hasRedaction).length
 
   return (
-    <div className="flex flex-col overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
+    <div className="flex shrink-0 flex-col overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950">
       <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/70 px-3 py-2">
         <span className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
           {title}
@@ -67,7 +67,7 @@ export function EventDetailPanel(): React.JSX.Element {
   }
 
   return (
-    <aside className="flex w-[420px] shrink-0 flex-col gap-4 overflow-auto border-l border-zinc-800 bg-zinc-900/30 p-4">
+    <aside className="flex min-h-0 w-[420px] shrink-0 flex-col gap-4 overflow-y-auto border-l border-zinc-800 bg-zinc-900/30 p-4">
       <div className="flex items-start justify-between gap-3 border-b border-zinc-800 pb-3">
         <div className="min-w-0">
           <div className="truncate font-mono text-sm font-semibold text-zinc-100">

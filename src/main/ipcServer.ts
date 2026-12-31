@@ -5,10 +5,15 @@ import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { redactValue } from '../proxy/redactor'
-import type { ApprovalDecisionPayload, ApprovalRequestRecord } from '../shared/types'
+import type {
+  ApprovalDecisionPayload,
+  ApprovalRequestRecord,
+  PolicyRuleRecord
+} from '../shared/types'
 import {
   endSession,
   insertToolEvent,
+  listPolicyRules,
   upsertSession,
   type CreateSessionInput,
   type CreateToolEventInput,
@@ -42,6 +47,7 @@ export interface TelemetryServerHandle {
   getConnectedCount: () => number
   listPendingApprovals: () => ApprovalRequestRecord[]
   resolveApproval: (decision: ApprovalDecisionPayload) => boolean
+  syncRules: (rules: PolicyRuleRecord[]) => void
   close: () => Promise<void>
 }
 
@@ -292,6 +298,9 @@ export async function startTelemetryServer(
           clearTimeout(authTimer)
           authenticatedSockets.add(socket)
           notifyCount()
+          if (socket.writable && !socket.destroyed) {
+            socket.write(JSON.stringify({ type: 'rules_sync', rules: listPolicyRules(db) }) + '\n')
+          }
           continue
         }
 
@@ -339,6 +348,15 @@ export async function startTelemetryServer(
     return true
   }
 
+  const syncRules = (rules: PolicyRuleRecord[]): void => {
+    const payload = JSON.stringify({ type: 'rules_sync', rules }) + '\n'
+    for (const socket of authenticatedSockets) {
+      if (socket.writable && !socket.destroyed) {
+        socket.write(payload)
+      }
+    }
+  }
+
   const close = async (): Promise<void> => {
     for (const approvalId of Array.from(pendingApprovals.keys())) {
       pendingApprovals.delete(approvalId)
@@ -377,6 +395,7 @@ export async function startTelemetryServer(
     listPendingApprovals: () =>
       Array.from(pendingApprovals.values()).map((entry) => entry.approval),
     resolveApproval,
+    syncRules,
     close
   }
 }

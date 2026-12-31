@@ -98,6 +98,7 @@ export function createTelemetryClient(
   options: {
     configPath?: string
     disabled?: boolean
+    onRulesSync?: (rules: unknown[]) => void
   } = {}
 ): TelemetryClient {
   const disconnectedApproval = (reason: string): Promise<ApprovalTelemetryOutcome> =>
@@ -183,6 +184,10 @@ export function createTelemetryClient(
       return
     }
     const record = parsed as Record<string, unknown>
+    if (record.type === 'rules_sync' && Array.isArray(record.rules)) {
+      options.onRulesSync?.(record.rules)
+      return
+    }
     if (record.type !== 'approval_decision' || typeof record.approvalId !== 'string') {
       return
     }
@@ -324,7 +329,7 @@ export function createTelemetryClient(
           resolve({
             approved: false,
             decision: 'block',
-            reason: `Blocked: approval timed out after ${Math.round(timeoutMs / 1000)}s`
+            reason: `Blocked: approval timed out after ${Math.round(timeoutMs / 1000)}s without user response`
           })
         }, timeoutMs)
         timer.unref()

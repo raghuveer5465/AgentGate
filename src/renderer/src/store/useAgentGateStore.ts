@@ -7,7 +7,8 @@ import type {
   NavSection,
   PolicyRuleRecord,
   SessionRecord,
-  ToolEventRecord
+  ToolEventRecord,
+  UpsertPolicyRuleInput
 } from '../../../shared/types'
 
 const MAX_RENDERER_EVENTS = 500
@@ -41,6 +42,12 @@ export interface AgentGateState {
     decision: ApprovalDecisionPayload,
     bridge?: AgentGateBridge
   ) => Promise<boolean>
+  upsertRule: (
+    input: UpsertPolicyRuleInput,
+    bridge?: AgentGateBridge
+  ) => Promise<PolicyRuleRecord | null>
+  deleteRule: (id: string, bridge?: AgentGateBridge) => Promise<boolean>
+  reorderRules: (orderedIds: string[], bridge?: AgentGateBridge) => Promise<PolicyRuleRecord[]>
 }
 
 function resolveBridge(bridge?: AgentGateBridge): AgentGateBridge | null {
@@ -199,7 +206,9 @@ export const useAgentGateStore = create<AgentGateState>((set, get) => ({
         ? { sessionId: selectedSessionId, limit: MAX_RENDERER_EVENTS }
         : { limit: MAX_RENDERER_EVENTS }
     )
-    set({ events })
+    if (get().selectedSessionId === selectedSessionId) {
+      set({ events })
+    }
   },
 
   setSelectedEventId: (selectedEventId) => set({ selectedEventId }),
@@ -329,5 +338,39 @@ export const useAgentGateStore = create<AgentGateState>((set, get) => ({
       get().removeApproval(decision.approvalId)
     }
     return sent
+  },
+
+  upsertRule: async (input, bridge) => {
+    const api = resolveBridge(bridge)
+    if (!api) {
+      return null
+    }
+    const saved = await api.upsertRule(input)
+    const rules = await api.listRules()
+    set({ rules })
+    return saved
+  },
+
+  deleteRule: async (id, bridge) => {
+    const api = resolveBridge(bridge)
+    if (!api) {
+      return false
+    }
+    const deleted = await api.deleteRule(id)
+    if (deleted) {
+      const rules = await api.listRules()
+      set({ rules })
+    }
+    return deleted
+  },
+
+  reorderRules: async (orderedIds, bridge) => {
+    const api = resolveBridge(bridge)
+    if (!api) {
+      return get().rules
+    }
+    const rules = await api.reorderRules(orderedIds)
+    set({ rules })
+    return rules
   }
 }))

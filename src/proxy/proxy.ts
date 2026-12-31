@@ -4,9 +4,10 @@ import { basename } from 'node:path'
 import { CallToolRequestSchema } from '@modelcontextprotocol/core'
 import { redactText, redactValue } from './redactor.ts'
 import {
-  DEFAULT_RULES,
+  compilePolicyRules,
   deriveAllowedRootsFromArgs,
   evaluateToolCall,
+  loadSavedRules,
   resolveAllowedRoots,
   type FirewallRule,
   type RuleAction
@@ -28,6 +29,7 @@ export interface ProxyOptions {
   args: string[]
   allowedRoots?: string[]
   rules?: FirewallRule[]
+  rulesPath?: string
   approvalTimeoutMs?: number
   ipcConfigPath?: string
   disableTelemetry?: boolean
@@ -203,6 +205,13 @@ interface PendingRuleMeta {
   redacted: boolean
 }
 
+function buildSessionAllowKey(toolName: string, resolvedPaths: string[]): string {
+  const normalizedPaths = resolvedPaths.map((resolvedPath) =>
+    process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath
+  )
+  return JSON.stringify({ toolName, paths: normalizedPaths })
+}
+
 function forwardApprovedToolCall(
   child: ChildProcessWithoutNullStreams,
   id: string | number | null,
@@ -246,7 +255,8 @@ async function handleAskApprovalCall(options: {
   reason: string
   approvalTimeoutMs: number
   sessionId: string
-  rules: FirewallRule[]
+  getRules: () => FirewallRule[]
+  getRulesCorruptReason: () => string | null
   resolvedRoots: string[]
   telemetry: TelemetryClient
   child: ChildProcessWithoutNullStreams
@@ -257,6 +267,7 @@ async function handleAskApprovalCall(options: {
   inFlightApprovals: Set<string | number>
   heldApprovals: Map<string | number, () => void>
   cancelledRequestIds: Set<string | number>
+  sessionAllows: Set<string>
   onApprovalSettled: () => void
 }): Promise<void> {
   const startedAtMs = performance.now()
@@ -420,10 +431,16 @@ async function handleAskApprovalCall(options: {
       return
     }
 
+    const corruptReason = options.getRulesCorruptReason()
+    if (corruptReason) {
+      recordBlockedOutcome('corrupt-rules', 'block', corruptReason, candidateArgs)
+      return
+    }
+
     const recheck = evaluateToolCall(
       options.toolName,
       candidateArgs,
-      options.rules,
+      options.getRules(),
       options.resolvedRoots
     )
     if (!recheck.allowed && recheck.matchedAction !== 'ask') {
@@ -437,6 +454,10 @@ async function handleAskApprovalCall(options: {
 
     if (options.cancelledRequestIds.has(options.id)) {
       return
+    }
+
+    if (outcome.decision === 'approve' && outcome.scope === 'session') {
+      options.sessionAllows.add(buildSessionAllowKey(options.toolName, recheck.resolvedPaths))
     }
 
     forwardApprovedToolCall(
@@ -476,14 +497,35 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
     options.allowedRoots !== undefined
       ? resolveAllowedRoots(options.allowedRoots)
       : deriveAllowedRootsFromArgs(options.args)
-  const rules = options.rules ?? DEFAULT_RULES
+  let activeRules: FirewallRule[] = options.rules ?? []
+  let rulesCorruptReason: string | null = null
+  if (options.rules === undefined) {
+    const loaded = loadSavedRules(options.rulesPath)
+    if (loaded.ok) {
+      activeRules = loaded.rules
+    } else {
+      rulesCorruptReason = loaded.reason
+    }
+  }
   const approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
 
   const child = spawnServerProcess(options.command, options.args)
   const sessionId = randomUUID()
   const telemetry = createTelemetryClient({
     configPath: options.ipcConfigPath,
-    disabled: options.disableTelemetry
+    disabled: options.disableTelemetry,
+    onRulesSync:
+      options.rules !== undefined
+        ? undefined
+        : (rawRules) => {
+            const compiled = compilePolicyRules(rawRules)
+            if (compiled.ok) {
+              activeRules = compiled.rules
+              rulesCorruptReason = null
+            } else {
+              rulesCorruptReason = compiled.reason
+            }
+          }
   })
   const pendingClientRequests = new Map<string | number, PendingClientRequest>()
   const pendingRuleMetadata = new Map<string | number, PendingRuleMeta>()
@@ -491,11 +533,17 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
   const inFlightApprovals = new Set<string | number>()
   const heldApprovals = new Map<string | number, () => void>()
   const cancelledRequestIds = new Set<string | number>()
+  const sessionAllows = new Set<string>()
   let inputEnded = false
   let shuttingDown = false
 
   const closeChildStdinIfReady = (): void => {
-    if (inputEnded && inFlightApprovals.size === 0 && !shuttingDown) {
+    if (
+      inputEnded &&
+      inFlightApprovals.size === 0 &&
+      pendingClientRequests.size === 0 &&
+      !shuttingDown
+    ) {
       try {
         child.stdin.end()
       } catch {
@@ -544,7 +592,11 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
       logStderr(errorOutput, 'blocked_unreadable_client_input')
       writeProtocolMessage(
         output,
-        createJsonRpcError(null, -32700, 'Blocked invalid JSON-RPC input')
+        createJsonRpcError(
+          null,
+          -32700,
+          'Blocked: invalid or unreadable JSON-RPC input (expected a UTF-8 JSON object)'
+        )
       )
       return
     }
@@ -573,7 +625,6 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
           arguments?: Record<string, unknown>
         }
         const toolArgs = params.arguments ?? {}
-        const evaluation = evaluateToolCall(params.name, toolArgs, rules, resolvedRoots)
         const rawArgsJson = JSON.stringify(toolArgs)
         const redactedArgs = redactValue(toolArgs)
         const argsRedacted = JSON.stringify(redactedArgs) !== rawArgsJson
@@ -584,8 +635,65 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
             arguments: redactedArgs
           }
         }
+        if (rulesCorruptReason) {
+          const errorResponse = createJsonRpcError(id, -32001, rulesCorruptReason)
+          logStderr(errorOutput, 'blocked_tool_call', {
+            id,
+            toolName: params.name,
+            arguments: redactedArgs,
+            ruleId: 'corrupt-rules',
+            matchedAction: 'block',
+            effectiveAction: 'block',
+            reason: rulesCorruptReason
+          })
+          telemetry.sendToolEvent({
+            sessionId,
+            createdAt: new Date().toISOString(),
+            toolName: params.name,
+            decision: 'blocked',
+            redacted: argsRedacted,
+            ruleId: 'corrupt-rules',
+            matchedAction: 'block',
+            latencyMs: 0,
+            request: redactedRequest,
+            response: redactValue(errorResponse),
+            errorMessage: redactText(rulesCorruptReason)
+          })
+          if (id !== null) {
+            writeProtocolMessage(output, errorResponse)
+          }
+          return
+        }
+        const evaluation = evaluateToolCall(params.name, toolArgs, activeRules, resolvedRoots)
         if (!evaluation.allowed) {
           if (evaluation.matchedAction === 'ask' && id !== null) {
+            const sessionKey = buildSessionAllowKey(params.name, evaluation.resolvedPaths)
+            if (sessionAllows.has(sessionKey)) {
+              pendingRuleMetadata.set(id, {
+                ruleId: 'session-allow',
+                matchedAction: 'ask',
+                request: redactedRequest,
+                redacted: argsRedacted
+              })
+              pendingClientRequests.set(id, {
+                method: 'tools/call',
+                startedAtMs: performance.now(),
+                toolName: params.name,
+                arguments: redactedArgs
+              })
+              if (child.stdin.writable) {
+                child.stdin.write(
+                  JSON.stringify({
+                    ...validation.message,
+                    params: {
+                      ...params,
+                      arguments: toolArgs
+                    }
+                  }) + '\n'
+                )
+              }
+              return
+            }
             void handleAskApprovalCall({
               id,
               originalMessage: validation.message,
@@ -597,7 +705,8 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
               reason: evaluation.reason,
               approvalTimeoutMs,
               sessionId,
-              rules,
+              getRules: () => activeRules,
+              getRulesCorruptReason: () => rulesCorruptReason,
               resolvedRoots,
               telemetry,
               child,
@@ -608,6 +717,7 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
               inFlightApprovals,
               heldApprovals,
               cancelledRequestIds,
+              sessionAllows,
               onApprovalSettled: closeChildStdinIfReady
             })
             return
@@ -763,6 +873,7 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
       })
     }
     writeProtocolMessage(output, redactedResponse)
+    closeChildStdinIfReady()
   })
 
   child.stderr.on('data', (chunk: Buffer) => {
@@ -772,6 +883,14 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
   input.on('end', () => {
     inputEnded = true
     closeChildStdinIfReady()
+    if (inFlightApprovals.size > 0 || pendingClientRequests.size > 0) {
+      const fallbackTimer = setTimeout(() => {
+        if (!shuttingDown && child.stdin.writable && inFlightApprovals.size === 0) {
+          child.stdin.end()
+        }
+      }, 3000)
+      fallbackTimer.unref()
+    }
   })
 
   return new Promise<number>((resolve) => {

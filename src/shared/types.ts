@@ -44,6 +44,7 @@ export interface PolicyRuleRecord {
   argumentRegex: string | null
   pathRegex: string | null
   enabled: boolean
+  sortOrder: number
   createdAt: string
   updatedAt: string
 }
@@ -55,6 +56,7 @@ export interface UpsertPolicyRuleInput {
   argumentRegex?: string | null
   pathRegex?: string | null
   enabled?: boolean
+  sortOrder?: number
 }
 
 export interface ApprovalRequestRecord {
@@ -84,7 +86,9 @@ export const IPC_CHANNELS = {
   LIST_RULES: 'agentgate:list-rules',
   UPSERT_RULE: 'agentgate:upsert-rule',
   DELETE_RULE: 'agentgate:delete-rule',
+  REORDER_RULES: 'agentgate:reorder-rules',
   GET_CONNECTION_COUNT: 'agentgate:get-connection-count',
+  COPY_MCP_CONFIG: 'agentgate:copy-mcp-config',
   LIST_PENDING_APPROVALS: 'agentgate:list-pending-approvals',
   SUBMIT_APPROVAL_DECISION: 'agentgate:submit-approval-decision',
   ON_TOOL_EVENT: 'agentgate:on-tool-event',
@@ -101,7 +105,9 @@ export interface AgentGateBridge {
   listRules: () => Promise<PolicyRuleRecord[]>
   upsertRule: (input: UpsertPolicyRuleInput) => Promise<PolicyRuleRecord>
   deleteRule: (id: string) => Promise<boolean>
+  reorderRules: (orderedIds: string[]) => Promise<PolicyRuleRecord[]>
   getConnectionCount: () => Promise<number>
+  copyMcpConfig: () => Promise<string>
   listPendingApprovals: () => Promise<ApprovalRequestRecord[]>
   submitApprovalDecision: (decision: ApprovalDecisionPayload) => Promise<boolean>
   onToolEvent: (listener: (event: ToolEventRecord) => void) => () => void

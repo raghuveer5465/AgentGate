@@ -236,6 +236,19 @@ function ApprovalDialogContent({
                   void submitApprovalDecision({
                     approvalId: approval.approvalId,
                     decision: 'approve',
+                    scope: 'session'
+                  })
+                }
+                className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+              >
+                Allow for Session
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void submitApprovalDecision({
+                    approvalId: approval.approvalId,
+                    decision: 'approve',
                     scope: 'once'
                   })
                 }

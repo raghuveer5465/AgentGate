@@ -28,7 +28,7 @@ export function LiveFeed(): React.JSX.Element {
   const visibleEvents = filterEvents(events, filterMode, searchQuery, selectedSessionId)
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-900/30 px-4 py-3">
         <input
           type="search"

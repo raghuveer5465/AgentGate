@@ -31,7 +31,10 @@ const agentgateApi: AgentGateBridge = {
   upsertRule: (input: UpsertPolicyRuleInput): Promise<PolicyRuleRecord> =>
     ipcRenderer.invoke(IPC_CHANNELS.UPSERT_RULE, input),
   deleteRule: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.DELETE_RULE, id),
+  reorderRules: (orderedIds: string[]): Promise<PolicyRuleRecord[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.REORDER_RULES, orderedIds),
   getConnectionCount: (): Promise<number> => ipcRenderer.invoke(IPC_CHANNELS.GET_CONNECTION_COUNT),
+  copyMcpConfig: (): Promise<string> => ipcRenderer.invoke(IPC_CHANNELS.COPY_MCP_CONFIG),
   listPendingApprovals: (): Promise<ApprovalRequestRecord[]> =>
     ipcRenderer.invoke(IPC_CHANNELS.LIST_PENDING_APPROVALS),
   submitApprovalDecision: (decision: ApprovalDecisionPayload): Promise<boolean> =>

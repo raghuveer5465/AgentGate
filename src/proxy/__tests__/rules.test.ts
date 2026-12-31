@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   DEFAULT_RULES,
   evaluateToolCall,
+  loadSavedRules,
   resolveAllowedRoots,
   resolveContainedPath,
   type FirewallRule
@@ -158,7 +159,8 @@ describe('rules engine and path containment', () => {
       resolvedRoots
     )
     expect(unknownTool.allowed).toBe(false)
-    expect(unknownTool.ruleId).toBe('default-deny')
+    expect(unknownTool.matchedAction).toBe('ask')
+    expect(unknownTool.ruleId).toBe('default-ask')
   })
 
   it('enforces block > ask > allow precedence regardless of rule order', () => {
@@ -256,5 +258,34 @@ describe('rules engine and path containment', () => {
       resolvedRoots
     )
     expect(readOnlySearch.allowed).toBe(true)
+  })
+
+  it('uses default rules when rules.json is missing and blocks when corrupt', () => {
+    const missingResult = loadSavedRules(path.join(tempRoot, 'missing-rules.json'))
+    expect(missingResult.ok).toBe(true)
+    if (missingResult.ok) {
+      expect(missingResult.rules.length).toBe(DEFAULT_RULES.length)
+    }
+
+    const corruptPath = path.join(tempRoot, 'corrupt-rules.json')
+    writeFileSync(corruptPath, '{not valid json')
+    const corruptResult = loadSavedRules(corruptPath)
+    expect(corruptResult.ok).toBe(false)
+
+    const badRegexPath = path.join(tempRoot, 'bad-regex.json')
+    writeFileSync(
+      badRegexPath,
+      JSON.stringify([
+        {
+          id: 'broken',
+          action: 'block',
+          toolName: null,
+          argumentRegex: '[unclosed',
+          pathRegex: null,
+          enabled: true
+        }
+      ])
+    )
+    expect(loadSavedRules(badRegexPath).ok).toBe(false)
   })
 })

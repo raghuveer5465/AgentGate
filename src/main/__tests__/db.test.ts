@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -6,11 +6,13 @@ import type { DatabaseSync } from 'node:sqlite'
 import {
   deletePolicyRule,
   endSession,
+  exportRulesSnapshot,
   insertToolEvent,
   listPolicyRules,
   listSessions,
   listToolEvents,
   openDatabase,
+  reorderPolicyRules,
   upsertPolicyRule,
   upsertSession
 } from '../db'
@@ -130,5 +132,25 @@ describe('sqlite repository', () => {
 
     expect(deletePolicyRule(db, 'custom-block-passwd')).toBe(true)
     expect(deletePolicyRule(db, 'custom-block-passwd')).toBe(false)
+  })
+
+  it('reorders policy rules, rejects invalid regexes, and exports rules.json', () => {
+    const initialIds = listPolicyRules(db).map((rule) => rule.id)
+    const reversed = [...initialIds].reverse()
+    const reordered = reorderPolicyRules(db, reversed)
+    expect(reordered.map((rule) => rule.id)).toEqual(reversed)
+
+    expect(() =>
+      upsertPolicyRule(db, {
+        id: 'bad-regex-rule',
+        action: 'block',
+        pathRegex: '[unclosed'
+      })
+    ).toThrow()
+
+    const snapshotPath = path.join(tempDir, 'rules.json')
+    exportRulesSnapshot(db, snapshotPath)
+    const parsed = JSON.parse(readFileSync(snapshotPath, 'utf8')) as Array<{ id: string }>
+    expect(parsed.map((rule) => rule.id)).toEqual(reversed)
   })
 })

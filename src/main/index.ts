@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain } from 'electron'
+import { app, clipboard, shell, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'path'
 import type { DatabaseSync } from 'node:sqlite'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
@@ -11,13 +11,16 @@ import {
 } from '../shared/types'
 import {
   deletePolicyRule,
+  exportRulesSnapshot,
   listPolicyRules,
   listSessions,
   listToolEvents,
   openDatabase,
+  reorderPolicyRules,
   upsertPolicyRule
 } from './db'
 import { startTelemetryServer, type TelemetryServerHandle } from './ipcServer'
+import { buildMcpServerConfigJson, resolveProjectRoot } from './mcpConfig'
 
 let database: DatabaseSync | null = null
 let telemetryServer: TelemetryServerHandle | null = null
@@ -56,18 +59,43 @@ function registerIpcHandlers(): void {
     if (!database) {
       throw new Error('Database is not initialized')
     }
-    return upsertPolicyRule(database, input)
+    const updated = upsertPolicyRule(database, input)
+    const rules = exportRulesSnapshot(database)
+    telemetryServer?.syncRules(rules)
+    return updated
   })
 
   ipcMain.handle(IPC_CHANNELS.DELETE_RULE, (_event, id: string) => {
     if (!database) {
       return false
     }
-    return deletePolicyRule(database, id)
+    const deleted = deletePolicyRule(database, id)
+    if (deleted) {
+      const rules = exportRulesSnapshot(database)
+      telemetryServer?.syncRules(rules)
+    }
+    return deleted
+  })
+
+  ipcMain.handle(IPC_CHANNELS.REORDER_RULES, (_event, orderedIds: string[]) => {
+    if (!database) {
+      return []
+    }
+    const rules = reorderPolicyRules(database, orderedIds)
+    exportRulesSnapshot(database)
+    telemetryServer?.syncRules(rules)
+    return rules
   })
 
   ipcMain.handle(IPC_CHANNELS.GET_CONNECTION_COUNT, () => {
     return telemetryServer?.getConnectedCount() ?? 0
+  })
+
+  ipcMain.handle(IPC_CHANNELS.COPY_MCP_CONFIG, () => {
+    const projectRoot = resolveProjectRoot([app.getAppPath()])
+    const json = buildMcpServerConfigJson({ projectRoot })
+    clipboard.writeText(json)
+    return json
   })
 
   ipcMain.handle(IPC_CHANNELS.LIST_PENDING_APPROVALS, () => {
@@ -116,6 +144,7 @@ function createWindow(): void {
 app.whenReady().then(async () => {
   electronApp.setAppUserModelId('com.agentgate.app')
   database = openDatabase(join(app.getPath('userData'), 'agentgate.db'))
+  exportRulesSnapshot(database)
   telemetryServer = await startTelemetryServer(database, {
     onToolEvent: (event) => broadcastToRenderers(IPC_CHANNELS.ON_TOOL_EVENT, event),
     onSessionChange: (session) => broadcastToRenderers(IPC_CHANNELS.ON_SESSION_CHANGE, session),

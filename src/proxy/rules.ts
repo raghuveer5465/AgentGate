@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
 
 export type RuleAction = 'allow' | 'ask' | 'block'
@@ -10,6 +11,26 @@ export interface FirewallRule {
   argumentRegex?: RegExp
   pathRegex?: RegExp
 }
+
+export interface SerializedPolicyRule {
+  id: string
+  action: RuleAction
+  toolName: string | null
+  argumentRegex: string | null
+  pathRegex: string | null
+  enabled: boolean
+  sortOrder?: number
+}
+
+export type RulesLoadResult =
+  | {
+      ok: true
+      rules: FirewallRule[]
+    }
+  | {
+      ok: false
+      reason: string
+    }
 
 export interface PathResolutionResult {
   ok: true
@@ -208,7 +229,7 @@ export function resolveContainedPath(rawPath: string, resolvedRoots: string[]): 
   }
 
   if (!isPathWithinRoots(resolved.resolvedPath, resolvedRoots)) {
-    return { ok: false, reason: 'Path escapes allowed root directory' }
+    return { ok: false, reason: `Blocked: path "${rawPath}" escapes allowed root directory` }
   }
 
   return resolved
@@ -329,7 +350,7 @@ export function evaluateToolCall(
       effectiveAction: 'block',
       matchedAction: 'block',
       ruleId: 'block-redacted-write',
-      reason: 'Blocked write or edit containing [REDACTED] placeholder',
+      reason: `Blocked: refusing "${toolName}" because arguments contain [REDACTED] placeholder`,
       resolvedPaths
     }
   }
@@ -342,9 +363,9 @@ export function evaluateToolCall(
     return {
       allowed: false,
       effectiveAction: 'block',
-      matchedAction: 'block',
-      ruleId: 'default-deny',
-      reason: `No rule matched tool "${toolName}"`,
+      matchedAction: 'ask',
+      ruleId: 'default-ask',
+      reason: `No rule matched tool "${toolName}" (approval required)`,
       resolvedPaths
     }
   }
@@ -395,4 +416,116 @@ export function deriveAllowedRootsFromArgs(args: string[]): string[] {
     }
   }
   return resolveAllowedRoots(candidateDirs)
+}
+
+export function getDefaultRulesFilePath(): string {
+  return process.env.AGENTGATE_RULES_PATH || path.join(homedir(), '.agentgate', 'rules.json')
+}
+
+function compileToolMatcher(toolName: string | null): string | RegExp | undefined {
+  if (toolName === null || toolName.trim().length === 0) {
+    return undefined
+  }
+  if (toolName === '*') {
+    return '*'
+  }
+  if (/[\\^$.*+?()[\]{}|]/.test(toolName)) {
+    return new RegExp(toolName)
+  }
+  return toolName
+}
+
+export function compilePolicyRules(rawRules: unknown): RulesLoadResult {
+  if (!Array.isArray(rawRules)) {
+    return { ok: false, reason: 'Rules configuration must be a JSON array' }
+  }
+
+  const normalized = [...rawRules].sort((left, right) => {
+    const leftOrder =
+      typeof left === 'object' &&
+      left !== null &&
+      typeof (left as SerializedPolicyRule).sortOrder === 'number'
+        ? (left as SerializedPolicyRule).sortOrder!
+        : 0
+    const rightOrder =
+      typeof right === 'object' &&
+      right !== null &&
+      typeof (right as SerializedPolicyRule).sortOrder === 'number'
+        ? (right as SerializedPolicyRule).sortOrder!
+        : 0
+    return leftOrder - rightOrder
+  })
+
+  const compiled: FirewallRule[] = []
+  for (const entry of normalized) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      return { ok: false, reason: 'Every rule entry must be an object' }
+    }
+    const record = entry as Record<string, unknown>
+    if (
+      typeof record.id !== 'string' ||
+      record.id.trim().length === 0 ||
+      (record.action !== 'allow' && record.action !== 'ask' && record.action !== 'block') ||
+      typeof record.enabled !== 'boolean'
+    ) {
+      return { ok: false, reason: 'Rule entry has invalid id, action, or enabled flag' }
+    }
+    if (!record.enabled) {
+      continue
+    }
+    try {
+      const toolName =
+        record.toolName === null || record.toolName === undefined
+          ? undefined
+          : typeof record.toolName === 'string'
+            ? compileToolMatcher(record.toolName)
+            : (() => {
+                throw new Error('Invalid toolName')
+              })()
+      const argumentRegex =
+        record.argumentRegex === null || record.argumentRegex === undefined
+          ? undefined
+          : typeof record.argumentRegex === 'string' && record.argumentRegex.length > 0
+            ? new RegExp(record.argumentRegex, 'i')
+            : typeof record.argumentRegex === 'string'
+              ? undefined
+              : (() => {
+                  throw new Error('Invalid argumentRegex')
+                })()
+      const pathRegex =
+        record.pathRegex === null || record.pathRegex === undefined
+          ? undefined
+          : typeof record.pathRegex === 'string' && record.pathRegex.length > 0
+            ? new RegExp(record.pathRegex, 'i')
+            : typeof record.pathRegex === 'string'
+              ? undefined
+              : (() => {
+                  throw new Error('Invalid pathRegex')
+                })()
+
+      compiled.push({
+        id: record.id,
+        action: record.action,
+        toolName,
+        argumentRegex,
+        pathRegex
+      })
+    } catch {
+      return { ok: false, reason: `Rule "${record.id}" contains an invalid regular expression` }
+    }
+  }
+
+  return { ok: true, rules: compiled }
+}
+
+export function loadSavedRules(rulesPath: string = getDefaultRulesFilePath()): RulesLoadResult {
+  if (!existsSync(rulesPath)) {
+    return { ok: true, rules: DEFAULT_RULES }
+  }
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(rulesPath, 'utf8'))
+    return compilePolicyRules(parsed)
+  } catch {
+    return { ok: false, reason: `Blocked: corrupt or unreadable rules file at ${rulesPath}` }
+  }
 }

@@ -1,7 +1,8 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { redactText, redactValue } from '../proxy/redactor'
+import { compilePolicyRules, getDefaultRulesFilePath } from '../proxy/rules'
 import type {
   EventDecision,
   PolicyRuleRecord,
@@ -78,6 +79,7 @@ interface PolicyRuleRow {
   argument_regex: string | null
   path_regex: string | null
   enabled: number
+  sort_order: number
   created_at: string
   updated_at: string
 }
@@ -152,9 +154,25 @@ function mapPolicyRuleRow(row: PolicyRuleRow): PolicyRuleRecord {
     argumentRegex: row.argument_regex,
     pathRegex: row.path_regex,
     enabled: row.enabled === 1,
+    sortOrder: row.sort_order ?? 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   }
+}
+
+function ensurePolicyRulesSortOrderColumn(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(policy_rules)').all() as Array<{ name: string }>
+  if (columns.some((column) => column.name === 'sort_order')) {
+    return
+  }
+  db.exec('ALTER TABLE policy_rules ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0')
+  const rows = db
+    .prepare('SELECT id FROM policy_rules ORDER BY created_at ASC, id ASC')
+    .all() as Array<{ id: string }>
+  const update = db.prepare('UPDATE policy_rules SET sort_order = ? WHERE id = ?')
+  rows.forEach((row, index) => {
+    update.run(index, row.id)
+  })
 }
 
 function seedDefaultPolicyRules(db: DatabaseSync): void {
@@ -164,9 +182,9 @@ function seedDefaultPolicyRules(db: DatabaseSync): void {
   if (countRow.count > 0) {
     return
   }
-  for (const rule of DEFAULT_POLICY_RULES) {
-    upsertPolicyRule(db, rule)
-  }
+  DEFAULT_POLICY_RULES.forEach((rule, index) => {
+    upsertPolicyRule(db, { ...rule, sortOrder: index })
+  })
 }
 
 export function openDatabase(dbPath: string): DatabaseSync {
@@ -217,10 +235,12 @@ export function openDatabase(dbPath: string): DatabaseSync {
       argument_regex TEXT,
       path_regex TEXT,
       enabled INTEGER NOT NULL DEFAULT 1,
+      sort_order INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
   `)
+  ensurePolicyRulesSortOrderColumn(db)
   seedDefaultPolicyRules(db)
   return db
 }
@@ -366,13 +386,42 @@ export function listToolEvents(db: DatabaseSync, filter: ToolEventFilter = {}): 
 
 export function listPolicyRules(db: DatabaseSync): PolicyRuleRecord[] {
   const rows = db
-    .prepare('SELECT * FROM policy_rules ORDER BY created_at ASC, id ASC')
+    .prepare('SELECT * FROM policy_rules ORDER BY sort_order ASC, created_at ASC, id ASC')
     .all() as unknown as PolicyRuleRow[]
   return rows.map(mapPolicyRuleRow)
 }
 
 export function upsertPolicyRule(db: DatabaseSync, input: UpsertPolicyRuleInput): PolicyRuleRecord {
+  const candidateCheck = compilePolicyRules([
+    {
+      id: input.id,
+      action: input.action,
+      toolName: input.toolName ?? null,
+      argumentRegex: input.argumentRegex ?? null,
+      pathRegex: input.pathRegex ?? null,
+      enabled: input.enabled !== false,
+      sortOrder: input.sortOrder ?? 0
+    }
+  ])
+  if (!candidateCheck.ok) {
+    throw new Error(candidateCheck.reason)
+  }
+
   const now = new Date().toISOString()
+  const existing = db.prepare('SELECT sort_order FROM policy_rules WHERE id = ?').get(input.id) as
+    { sort_order: number } | undefined
+  let sortOrder = input.sortOrder
+  if (sortOrder === undefined) {
+    if (existing) {
+      sortOrder = existing.sort_order
+    } else {
+      const maxRow = db
+        .prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM policy_rules')
+        .get() as { max_order: number }
+      sortOrder = maxRow.max_order + 1
+    }
+  }
+
   db.prepare(
     `
     INSERT INTO policy_rules (
@@ -382,15 +431,17 @@ export function upsertPolicyRule(db: DatabaseSync, input: UpsertPolicyRuleInput)
       argument_regex,
       path_regex,
       enabled,
+      sort_order,
       created_at,
       updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       action = excluded.action,
       tool_name = excluded.tool_name,
       argument_regex = excluded.argument_regex,
       path_regex = excluded.path_regex,
       enabled = excluded.enabled,
+      sort_order = excluded.sort_order,
       updated_at = excluded.updated_at
     `
   ).run(
@@ -400,6 +451,7 @@ export function upsertPolicyRule(db: DatabaseSync, input: UpsertPolicyRuleInput)
     input.argumentRegex ?? null,
     input.pathRegex ?? null,
     input.enabled === false ? 0 : 1,
+    sortOrder,
     now,
     now
   )
@@ -410,7 +462,45 @@ export function upsertPolicyRule(db: DatabaseSync, input: UpsertPolicyRuleInput)
   return mapPolicyRuleRow(row)
 }
 
+export function reorderPolicyRules(db: DatabaseSync, orderedIds: string[]): PolicyRuleRecord[] {
+  const now = new Date().toISOString()
+  const update = db.prepare('UPDATE policy_rules SET sort_order = ?, updated_at = ? WHERE id = ?')
+  db.exec('BEGIN')
+  try {
+    let order = 0
+    for (const id of orderedIds) {
+      update.run(order, now, id)
+      order += 1
+    }
+    const existingRows = db
+      .prepare('SELECT id FROM policy_rules ORDER BY sort_order ASC, created_at ASC, id ASC')
+      .all() as Array<{ id: string }>
+    const seen = new Set(orderedIds)
+    for (const row of existingRows) {
+      if (!seen.has(row.id)) {
+        update.run(order, now, row.id)
+        order += 1
+      }
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  return listPolicyRules(db)
+}
+
 export function deletePolicyRule(db: DatabaseSync, id: string): boolean {
   const result = db.prepare('DELETE FROM policy_rules WHERE id = ?').run(id)
   return result.changes > 0
+}
+
+export function exportRulesSnapshot(
+  db: DatabaseSync,
+  rulesPath: string = getDefaultRulesFilePath()
+): PolicyRuleRecord[] {
+  const rules = listPolicyRules(db)
+  mkdirSync(dirname(rulesPath), { recursive: true })
+  writeFileSync(rulesPath, JSON.stringify(rules, null, 2) + '\n', 'utf8')
+  return rules
 }

@@ -4,7 +4,13 @@ import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import type { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { listToolEvents, openDatabase } from '../../main/db.ts'
+import {
+  exportRulesSnapshot,
+  listPolicyRules,
+  listToolEvents,
+  openDatabase,
+  upsertPolicyRule
+} from '../../main/db.ts'
 import { startTelemetryServer, type TelemetryServerHandle } from '../../main/ipcServer.ts'
 import type { ApprovalRequestRecord } from '../../shared/types.ts'
 import { startStdioProxy } from '../proxy.ts'
@@ -622,4 +628,311 @@ describe('ask approval hold, timeout, and disconnect behavior', () => {
       rmSync(outsideDir, { recursive: true, force: true })
     }
   }, 15000)
+
+  it('applies live rule changes to the next call without restart and blocks on corrupt rules.json', async () => {
+    const notesPath = path.join(sandboxDir, 'notes.txt')
+    writeFileSync(notesPath, 'hello')
+
+    const streams = createProxyStreams()
+    const proxyPromise = startStdioProxy({
+      command: process.execPath,
+      args: [
+        path.resolve('node_modules', '@modelcontextprotocol/server-filesystem', 'dist', 'index.js'),
+        sandboxDir
+      ],
+      allowedRoots: [sandboxDir],
+      rulesPath: path.join(tempDir, 'missing-rules.json'),
+      ipcConfigPath: server.configPath,
+      input: streams.input,
+      output: streams.output,
+      errorOutput: streams.errorOutput
+    })
+
+    const initReq = JSON.parse(
+      readFileSync(path.resolve('samples', 'initialize.request.json'), 'utf8')
+    )
+    streams.input.write(JSON.stringify(initReq) + '\n')
+    await waitFor(() => streams.responses.some((msg) => msg.id === 1))
+    streams.input.write(
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'
+    )
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 20,
+        method: 'tools/call',
+        params: { name: 'read_text_file', arguments: { path: notesPath } }
+      }) + '\n'
+    )
+    await waitFor(() => streams.responses.some((msg) => msg.id === 20))
+    const firstResp = streams.responses.find((msg) => msg.id === 20) as { result?: unknown }
+    expect(firstResp.result).toBeDefined()
+
+    upsertPolicyRule(db, {
+      id: 'block-notes-live',
+      action: 'block',
+      toolName: 'read_text_file',
+      pathRegex: 'notes\\.txt$'
+    })
+    server.syncRules(listPolicyRules(db))
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'read_text_file', arguments: { path: notesPath } }
+      }) + '\n'
+    )
+    await waitFor(() => streams.responses.some((msg) => msg.id === 21))
+    const secondResp = streams.responses.find((msg) => msg.id === 21) as {
+      error?: { code: number; message: string }
+    }
+    expect(secondResp.error?.code).toBe(-32001)
+    expect(secondResp.error?.message).toContain('block-notes-live')
+
+    streams.input.end()
+    expect(await proxyPromise).toBe(0)
+
+    const corruptRulesPath = path.join(tempDir, 'corrupt-rules.json')
+    writeFileSync(corruptRulesPath, '{invalid')
+    const corruptStreams = createProxyStreams()
+    const corruptProxy = startStdioProxy({
+      command: process.execPath,
+      args: [
+        path.resolve('node_modules', '@modelcontextprotocol/server-filesystem', 'dist', 'index.js'),
+        sandboxDir
+      ],
+      allowedRoots: [sandboxDir],
+      rulesPath: corruptRulesPath,
+      disableTelemetry: true,
+      input: corruptStreams.input,
+      output: corruptStreams.output,
+      errorOutput: corruptStreams.errorOutput
+    })
+    corruptStreams.input.write(JSON.stringify(initReq) + '\n')
+    await waitFor(() => corruptStreams.responses.some((msg) => msg.id === 1))
+    corruptStreams.input.write(
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'
+    )
+    corruptStreams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: { name: 'read_text_file', arguments: { path: notesPath } }
+      }) + '\n'
+    )
+    await waitFor(() => corruptStreams.responses.some((msg) => msg.id === 22))
+    const corruptResp = corruptStreams.responses.find((msg) => msg.id === 22) as {
+      error?: { code: number }
+    }
+    expect(corruptResp.error?.code).toBe(-32001)
+    corruptStreams.input.end()
+    expect(await corruptProxy).toBe(0)
+  }, 15000)
+
+  it('scopes Allow for Session to same tool+path, never overrides block, and enforces saved rules offline', async () => {
+    const approvals: ApprovalRequestRecord[] = []
+    await server.close()
+    server = await startTelemetryServer(db, {
+      endpoint: getTestEndpoint('session-allow'),
+      configPath: path.join(tempDir, 'ipc.json'),
+      onApprovalRequired: (approval) => approvals.push(approval)
+    })
+
+    const fileA = path.join(sandboxDir, 'session-a.txt')
+    const fileB = path.join(sandboxDir, 'session-b.txt')
+    const rulesPath = path.join(tempDir, 'rules.json')
+    exportRulesSnapshot(db, rulesPath)
+
+    const streams = createProxyStreams()
+    const proxyPromise = startStdioProxy({
+      command: process.execPath,
+      args: [
+        path.resolve(
+          'node_modules',
+          '@modelcontextprotocol',
+          'server-filesystem',
+          'dist',
+          'index.js'
+        ),
+        sandboxDir
+      ],
+      allowedRoots: [sandboxDir],
+      rulesPath,
+      ipcConfigPath: server.configPath,
+      approvalTimeoutMs: 10000,
+      input: streams.input,
+      output: streams.output,
+      errorOutput: streams.errorOutput
+    })
+
+    const initReq = JSON.parse(
+      readFileSync(path.resolve('samples', 'initialize.request.json'), 'utf8')
+    )
+    streams.input.write(JSON.stringify(initReq) + '\n')
+    await waitFor(() => streams.responses.some((msg) => msg.id === 1))
+    streams.input.write(
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'
+    )
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 30,
+        method: 'tools/call',
+        params: { name: 'write_file', arguments: { path: fileA, content: 'first' } }
+      }) + '\n'
+    )
+    await waitFor(() => approvals.length === 1)
+    expect(
+      server.resolveApproval({
+        approvalId: approvals[0].approvalId,
+        decision: 'approve',
+        scope: 'session'
+      })
+    ).toBe(true)
+    await waitFor(() => streams.responses.some((msg) => msg.id === 30))
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 31,
+        method: 'tools/call',
+        params: { name: 'write_file', arguments: { path: fileA, content: 'second' } }
+      }) + '\n'
+    )
+    await waitFor(() => streams.responses.some((msg) => msg.id === 31))
+    expect(approvals).toHaveLength(1)
+    expect(readFileSync(fileA, 'utf8')).toBe('second')
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 32,
+        method: 'tools/call',
+        params: { name: 'write_file', arguments: { path: fileB, content: 'other path' } }
+      }) + '\n'
+    )
+    await waitFor(() => approvals.length === 2)
+    expect(
+      server.resolveApproval({
+        approvalId: approvals[1].approvalId,
+        decision: 'block',
+        reason: 'User denied'
+      })
+    ).toBe(true)
+    await waitFor(() => streams.responses.some((msg) => msg.id === 32))
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 33,
+        method: 'tools/call',
+        params: { name: 'append_file', arguments: { path: fileA, content: 'more' } }
+      }) + '\n'
+    )
+    await waitFor(() => approvals.length === 3)
+    expect(
+      server.resolveApproval({
+        approvalId: approvals[2].approvalId,
+        decision: 'block',
+        reason: 'User denied'
+      })
+    ).toBe(true)
+    await waitFor(() => streams.responses.some((msg) => msg.id === 33))
+
+    upsertPolicyRule(db, {
+      id: 'block-file-a',
+      action: 'block',
+      toolName: 'write_file',
+      pathRegex: 'session-a\\.txt$'
+    })
+    const savedRules = exportRulesSnapshot(db, rulesPath)
+    server.syncRules(savedRules)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 34,
+        method: 'tools/call',
+        params: { name: 'write_file', arguments: { path: fileA, content: 'blocked now' } }
+      }) + '\n'
+    )
+    await waitFor(() => streams.responses.some((msg) => msg.id === 34))
+    const overriddenResp = streams.responses.find((msg) => msg.id === 34) as {
+      error?: { code: number; message: string }
+    }
+    expect(overriddenResp.error?.code).toBe(-32001)
+    expect(overriddenResp.error?.message).toContain('block-file-a')
+    expect(readFileSync(fileA, 'utf8')).toBe('second')
+
+    streams.input.end()
+    expect(await proxyPromise).toBe(0)
+
+    await server.close()
+    const offlineStreams = createProxyStreams()
+    const offlineProxy = startStdioProxy({
+      command: process.execPath,
+      args: [
+        path.resolve(
+          'node_modules',
+          '@modelcontextprotocol',
+          'server-filesystem',
+          'dist',
+          'index.js'
+        ),
+        sandboxDir
+      ],
+      allowedRoots: [sandboxDir],
+      rulesPath,
+      ipcConfigPath: path.join(tempDir, 'missing-ipc.json'),
+      input: offlineStreams.input,
+      output: offlineStreams.output,
+      errorOutput: offlineStreams.errorOutput
+    })
+
+    offlineStreams.input.write(JSON.stringify(initReq) + '\n')
+    await waitFor(() => offlineStreams.responses.some((msg) => msg.id === 1))
+    offlineStreams.input.write(
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'
+    )
+    offlineStreams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 35,
+        method: 'tools/call',
+        params: { name: 'read_text_file', arguments: { path: fileA } }
+      }) + '\n'
+    )
+    offlineStreams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 36,
+        method: 'tools/call',
+        params: { name: 'write_file', arguments: { path: fileA, content: 'offline block' } }
+      }) + '\n'
+    )
+    await waitFor(
+      () =>
+        offlineStreams.responses.some((msg) => msg.id === 35) &&
+        offlineStreams.responses.some((msg) => msg.id === 36)
+    )
+    const offlineRead = offlineStreams.responses.find((msg) => msg.id === 35) as {
+      result?: unknown
+    }
+    const offlineWrite = offlineStreams.responses.find((msg) => msg.id === 36) as {
+      error?: { code: number; message: string }
+    }
+    expect(offlineRead.result).toBeDefined()
+    expect(offlineWrite.error?.code).toBe(-32001)
+    expect(offlineWrite.error?.message).toContain('block-file-a')
+
+    offlineStreams.input.end()
+    expect(await offlineProxy).toBe(0)
+  }, 20000)
 })
