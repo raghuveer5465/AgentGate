@@ -1,6 +1,8 @@
 import { create } from 'zustand'
 import type {
   AgentGateBridge,
+  ApprovalDecisionPayload,
+  ApprovalRequestRecord,
   EventFilterMode,
   NavSection,
   PolicyRuleRecord,
@@ -17,6 +19,7 @@ export interface AgentGateState {
   events: ToolEventRecord[]
   selectedEventId: number | null
   rules: PolicyRuleRecord[]
+  pendingApprovals: ApprovalRequestRecord[]
   filterMode: EventFilterMode
   searchQuery: string
   connectedProxies: number
@@ -32,6 +35,12 @@ export interface AgentGateState {
   applySessionChange: (session: SessionRecord) => void
   applySessionEnded: (sessionId: string) => void
   setConnectedProxies: (count: number) => void
+  enqueueApproval: (approval: ApprovalRequestRecord) => void
+  removeApproval: (approvalId: string) => void
+  submitApprovalDecision: (
+    decision: ApprovalDecisionPayload,
+    bridge?: AgentGateBridge
+  ) => Promise<boolean>
 }
 
 function resolveBridge(bridge?: AgentGateBridge): AgentGateBridge | null {
@@ -156,6 +165,14 @@ export function buildHighlightedJsonLines(value: unknown): HighlightedJsonLine[]
   })
 }
 
+export function getRemainingApprovalSeconds(expiresAt: string, nowMs: number = Date.now()): number {
+  const expiresMs = new Date(expiresAt).getTime()
+  if (Number.isNaN(expiresMs)) {
+    return 0
+  }
+  return Math.max(0, Math.ceil((expiresMs - nowMs) / 1000))
+}
+
 export const useAgentGateStore = create<AgentGateState>((set, get) => ({
   activeSection: 'live',
   sessions: [],
@@ -163,6 +180,7 @@ export const useAgentGateStore = create<AgentGateState>((set, get) => ({
   events: [],
   selectedEventId: null,
   rules: [],
+  pendingApprovals: [],
   filterMode: 'all',
   searchQuery: '',
   connectedProxies: 0,
@@ -196,7 +214,7 @@ export const useAgentGateStore = create<AgentGateState>((set, get) => ({
       return
     }
     const selectedSessionId = get().selectedSessionId
-    const [sessions, events, rules, connectedProxies] = await Promise.all([
+    const [sessions, events, rules, connectedProxies, pendingApprovals] = await Promise.all([
       api.listSessions(100),
       api.listEvents(
         selectedSessionId
@@ -204,13 +222,15 @@ export const useAgentGateStore = create<AgentGateState>((set, get) => ({
           : { limit: MAX_RENDERER_EVENTS }
       ),
       api.listRules(),
-      api.getConnectionCount()
+      api.getConnectionCount(),
+      api.listPendingApprovals()
     ])
     set({
       sessions,
       events,
       rules,
       connectedProxies,
+      pendingApprovals,
       initialized: true
     })
   },
@@ -232,11 +252,19 @@ export const useAgentGateStore = create<AgentGateState>((set, get) => ({
     const unsubCount = api.onConnectionCount((count) => {
       get().setConnectedProxies(count)
     })
+    const unsubApprovalReq = api.onApprovalRequired((approval) => {
+      get().enqueueApproval(approval)
+    })
+    const unsubApprovalRes = api.onApprovalResolved((approvalId) => {
+      get().removeApproval(approvalId)
+    })
     return () => {
       unsubEvent()
       unsubSession()
       unsubEnded()
       unsubCount()
+      unsubApprovalReq()
+      unsubApprovalRes()
     }
   },
 
@@ -272,5 +300,34 @@ export const useAgentGateStore = create<AgentGateState>((set, get) => ({
     }))
   },
 
-  setConnectedProxies: (connectedProxies) => set({ connectedProxies })
+  setConnectedProxies: (connectedProxies) => set({ connectedProxies }),
+
+  enqueueApproval: (approval) => {
+    set((state) => {
+      if (state.pendingApprovals.some((existing) => existing.approvalId === approval.approvalId)) {
+        return state
+      }
+      return { pendingApprovals: [...state.pendingApprovals, approval] }
+    })
+  },
+
+  removeApproval: (approvalId) => {
+    set((state) => ({
+      pendingApprovals: state.pendingApprovals.filter(
+        (approval) => approval.approvalId !== approvalId
+      )
+    }))
+  },
+
+  submitApprovalDecision: async (decision, bridge) => {
+    const api = resolveBridge(bridge)
+    if (!api) {
+      return false
+    }
+    const sent = await api.submitApprovalDecision(decision)
+    if (sent) {
+      get().removeApproval(decision.approvalId)
+    }
+    return sent
+  }
 }))

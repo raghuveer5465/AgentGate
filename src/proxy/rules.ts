@@ -42,6 +42,19 @@ const WINDOWS_DRIVE_PREFIX = /^(?:\\\\[?.]\\)?[A-Za-z]:/
 const WINDOWS_UNC_ROOT = /^(?:\\\\[?.]\\UNC\\|\\\\(?![?.]\\))[^\\/]+[\\/][^\\/]+/i
 const WINDOWS_DEVICE_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\..*)?$/is
 const PATH_ARGUMENT_KEYS = ['path', 'source', 'destination'] as const
+const READ_ONLY_TOOL_NAMES = new Set([
+  'read_file',
+  'read_text_file',
+  'read_media_file',
+  'read_multiple_files',
+  'list_directory',
+  'list_directory_with_sizes',
+  'directory_tree',
+  'search_files',
+  'get_file_info',
+  'list_allowed_directories'
+])
+const REDACTED_MARKER = '[REDACTED]'
 
 export const DEFAULT_RULES: FirewallRule[] = [
   {
@@ -310,6 +323,17 @@ export function evaluateToolCall(
   }
 
   const serializedArgs = JSON.stringify(args)
+  if (!READ_ONLY_TOOL_NAMES.has(toolName) && serializedArgs.includes(REDACTED_MARKER)) {
+    return {
+      allowed: false,
+      effectiveAction: 'block',
+      matchedAction: 'block',
+      ruleId: 'block-redacted-write',
+      reason: 'Blocked write or edit containing [REDACTED] placeholder',
+      resolvedPaths
+    }
+  }
+
   const matchingRules = rules.filter((rule) =>
     ruleMatches(rule, toolName, serializedArgs, resolvedPaths)
   )

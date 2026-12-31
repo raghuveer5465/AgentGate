@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { ApprovalModal } from './components/ApprovalModal'
 import { EventDetailPanel } from './components/EventDetailPanel'
 import { LiveFeed } from './components/LiveFeed'
 import { Sidebar } from './components/Sidebar'
@@ -108,6 +109,7 @@ function App(): React.JSX.Element {
           />
         )}
       </div>
+      <ApprovalModal />
     </div>
   )
 }

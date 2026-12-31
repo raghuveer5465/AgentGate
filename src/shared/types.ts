@@ -57,6 +57,27 @@ export interface UpsertPolicyRuleInput {
   enabled?: boolean
 }
 
+export interface ApprovalRequestRecord {
+  approvalId: string
+  sessionId: string
+  requestId: string | number
+  toolName: string
+  arguments: Record<string, unknown>
+  hasRedactedArgs: boolean
+  ruleId: string
+  reason: string
+  createdAt: string
+  expiresAt: string
+}
+
+export interface ApprovalDecisionPayload {
+  approvalId: string
+  decision: 'approve' | 'block' | 'edit'
+  editedArguments?: Record<string, unknown>
+  scope?: 'once' | 'session'
+  reason?: string
+}
+
 export const IPC_CHANNELS = {
   LIST_SESSIONS: 'agentgate:list-sessions',
   LIST_EVENTS: 'agentgate:list-events',
@@ -64,10 +85,14 @@ export const IPC_CHANNELS = {
   UPSERT_RULE: 'agentgate:upsert-rule',
   DELETE_RULE: 'agentgate:delete-rule',
   GET_CONNECTION_COUNT: 'agentgate:get-connection-count',
+  LIST_PENDING_APPROVALS: 'agentgate:list-pending-approvals',
+  SUBMIT_APPROVAL_DECISION: 'agentgate:submit-approval-decision',
   ON_TOOL_EVENT: 'agentgate:on-tool-event',
   ON_SESSION_CHANGE: 'agentgate:on-session-change',
   ON_SESSION_ENDED: 'agentgate:on-session-ended',
-  ON_CONNECTION_COUNT: 'agentgate:on-connection-count'
+  ON_CONNECTION_COUNT: 'agentgate:on-connection-count',
+  ON_APPROVAL_REQUIRED: 'agentgate:on-approval-required',
+  ON_APPROVAL_RESOLVED: 'agentgate:on-approval-resolved'
 } as const
 
 export interface AgentGateBridge {
@@ -77,8 +102,12 @@ export interface AgentGateBridge {
   upsertRule: (input: UpsertPolicyRuleInput) => Promise<PolicyRuleRecord>
   deleteRule: (id: string) => Promise<boolean>
   getConnectionCount: () => Promise<number>
+  listPendingApprovals: () => Promise<ApprovalRequestRecord[]>
+  submitApprovalDecision: (decision: ApprovalDecisionPayload) => Promise<boolean>
   onToolEvent: (listener: (event: ToolEventRecord) => void) => () => void
   onSessionChange: (listener: (session: SessionRecord) => void) => () => void
   onSessionEnded: (listener: (sessionId: string) => void) => () => void
   onConnectionCount: (listener: (count: number) => void) => () => void
+  onApprovalRequired: (listener: (approval: ApprovalRequestRecord) => void) => () => void
+  onApprovalResolved: (listener: (approvalId: string) => void) => () => void
 }

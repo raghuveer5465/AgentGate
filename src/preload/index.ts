@@ -3,6 +3,8 @@ import { electronAPI } from '@electron-toolkit/preload'
 import {
   IPC_CHANNELS,
   type AgentGateBridge,
+  type ApprovalDecisionPayload,
+  type ApprovalRequestRecord,
   type PolicyRuleRecord,
   type SessionRecord,
   type ToolEventFilter,
@@ -30,10 +32,17 @@ const agentgateApi: AgentGateBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.UPSERT_RULE, input),
   deleteRule: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.DELETE_RULE, id),
   getConnectionCount: (): Promise<number> => ipcRenderer.invoke(IPC_CHANNELS.GET_CONNECTION_COUNT),
+  listPendingApprovals: (): Promise<ApprovalRequestRecord[]> =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIST_PENDING_APPROVALS),
+  submitApprovalDecision: (decision: ApprovalDecisionPayload): Promise<boolean> =>
+    ipcRenderer.invoke(IPC_CHANNELS.SUBMIT_APPROVAL_DECISION, decision),
   onToolEvent: (listener) => subscribe<ToolEventRecord>(IPC_CHANNELS.ON_TOOL_EVENT, listener),
   onSessionChange: (listener) => subscribe<SessionRecord>(IPC_CHANNELS.ON_SESSION_CHANGE, listener),
   onSessionEnded: (listener) => subscribe<string>(IPC_CHANNELS.ON_SESSION_ENDED, listener),
-  onConnectionCount: (listener) => subscribe<number>(IPC_CHANNELS.ON_CONNECTION_COUNT, listener)
+  onConnectionCount: (listener) => subscribe<number>(IPC_CHANNELS.ON_CONNECTION_COUNT, listener),
+  onApprovalRequired: (listener) =>
+    subscribe<ApprovalRequestRecord>(IPC_CHANNELS.ON_APPROVAL_REQUIRED, listener),
+  onApprovalResolved: (listener) => subscribe<string>(IPC_CHANNELS.ON_APPROVAL_RESOLVED, listener)
 }
 
 if (process.contextIsolated) {

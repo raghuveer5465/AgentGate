@@ -4,6 +4,8 @@ import { createServer, type Server, type Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { redactValue } from '../proxy/redactor'
+import type { ApprovalDecisionPayload, ApprovalRequestRecord } from '../shared/types'
 import {
   endSession,
   insertToolEvent,
@@ -27,6 +29,8 @@ export interface TelemetryServerOptions {
   onSessionChange?: (session: SessionRecord) => void
   onSessionEnded?: (sessionId: string) => void
   onToolEvent?: (event: ToolEventRecord) => void
+  onApprovalRequired?: (approval: ApprovalRequestRecord) => void
+  onApprovalResolved?: (approvalId: string) => void
   onConnectionCountChange?: (count: number) => void
   onUnauthorized?: () => void
 }
@@ -36,7 +40,14 @@ export interface TelemetryServerHandle {
   configPath: string
   token: string
   getConnectedCount: () => number
+  listPendingApprovals: () => ApprovalRequestRecord[]
+  resolveApproval: (decision: ApprovalDecisionPayload) => boolean
   close: () => Promise<void>
+}
+
+interface PendingApprovalEntry {
+  socket: Socket
+  approval: ApprovalRequestRecord
 }
 
 export function getDefaultIpcEndpoint(): string {
@@ -63,9 +74,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function parseApprovalRequest(raw: unknown): ApprovalRequestRecord | null {
+  if (!isRecord(raw)) {
+    return null
+  }
+  if (
+    typeof raw.approvalId !== 'string' ||
+    typeof raw.sessionId !== 'string' ||
+    (typeof raw.requestId !== 'string' && typeof raw.requestId !== 'number') ||
+    typeof raw.toolName !== 'string' ||
+    !isRecord(raw.arguments) ||
+    typeof raw.ruleId !== 'string' ||
+    typeof raw.reason !== 'string' ||
+    typeof raw.createdAt !== 'string' ||
+    typeof raw.expiresAt !== 'string'
+  ) {
+    return null
+  }
+  const rawArgsJson = JSON.stringify(raw.arguments)
+  const safeArgs = redactValue(raw.arguments)
+  const safeArgsJson = JSON.stringify(safeArgs)
+  return {
+    approvalId: raw.approvalId,
+    sessionId: raw.sessionId,
+    requestId: raw.requestId,
+    toolName: raw.toolName,
+    arguments: safeArgs,
+    hasRedactedArgs: Boolean(raw.hasRedactedArgs) || safeArgsJson !== rawArgsJson,
+    ruleId: raw.ruleId,
+    reason: raw.reason,
+    createdAt: raw.createdAt,
+    expiresAt: raw.expiresAt
+  }
+}
+
 function handleAuthenticatedMessage(
   db: DatabaseSync,
+  socket: Socket,
   message: Record<string, unknown>,
+  pendingApprovals: Map<string, PendingApprovalEntry>,
   options: TelemetryServerOptions
 ): void {
   const type = message.type
@@ -126,6 +173,23 @@ function handleAuthenticatedMessage(
     }
     const stored = insertToolEvent(db, input)
     options.onToolEvent?.(stored)
+    return
+  }
+
+  if (type === 'approval_required') {
+    const approval = parseApprovalRequest(message.approval)
+    if (!approval) {
+      return
+    }
+    pendingApprovals.set(approval.approvalId, { socket, approval })
+    options.onApprovalRequired?.(approval)
+    return
+  }
+
+  if (type === 'approval_expired' && typeof message.approvalId === 'string') {
+    if (pendingApprovals.delete(message.approvalId)) {
+      options.onApprovalResolved?.(message.approvalId)
+    }
   }
 }
 
@@ -147,6 +211,7 @@ export async function startTelemetryServer(
 
   const activeSockets = new Set<Socket>()
   const authenticatedSockets = new Set<Socket>()
+  const pendingApprovals = new Map<string, PendingApprovalEntry>()
 
   const notifyCount = (): void => {
     options.onConnectionCountChange?.(authenticatedSockets.size)
@@ -170,6 +235,12 @@ export async function startTelemetryServer(
       activeSockets.delete(socket)
       if (authenticatedSockets.delete(socket)) {
         notifyCount()
+      }
+      for (const [approvalId, entry] of pendingApprovals.entries()) {
+        if (entry.socket === socket) {
+          pendingApprovals.delete(approvalId)
+          options.onApprovalResolved?.(approvalId)
+        }
       }
     }
 
@@ -224,7 +295,7 @@ export async function startTelemetryServer(
           continue
         }
 
-        handleAuthenticatedMessage(db, parsed, options)
+        handleAuthenticatedMessage(db, socket, parsed, pendingApprovals, options)
       }
     })
   })
@@ -245,7 +316,29 @@ export async function startTelemetryServer(
   }
   writeFileSync(configPath, JSON.stringify(configPayload, null, 2) + '\n', { mode: 0o600 })
 
+  const resolveApproval = (decision: ApprovalDecisionPayload): boolean => {
+    const entry = pendingApprovals.get(decision.approvalId)
+    if (!entry) {
+      return false
+    }
+    pendingApprovals.delete(decision.approvalId)
+    if (entry.socket.writable && !entry.socket.destroyed) {
+      entry.socket.write(
+        JSON.stringify({
+          type: 'approval_decision',
+          ...decision
+        }) + '\n'
+      )
+    }
+    options.onApprovalResolved?.(decision.approvalId)
+    return true
+  }
+
   const close = async (): Promise<void> => {
+    for (const approvalId of Array.from(pendingApprovals.keys())) {
+      pendingApprovals.delete(approvalId)
+      options.onApprovalResolved?.(approvalId)
+    }
     for (const socket of activeSockets) {
       socket.destroy()
     }
@@ -276,6 +369,9 @@ export async function startTelemetryServer(
     configPath,
     token,
     getConnectedCount: () => authenticatedSockets.size,
+    listPendingApprovals: () =>
+      Array.from(pendingApprovals.values()).map((entry) => entry.approval),
+    resolveApproval,
     close
   }
 }

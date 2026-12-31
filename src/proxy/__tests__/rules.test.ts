@@ -210,4 +210,51 @@ describe('rules engine and path containment', () => {
     expect(askBeatsAllow.effectiveAction).toBe('block')
     expect(askBeatsAllow.ruleId).toBe('ask-notes')
   })
+
+  it('unconditionally blocks writes or edits containing [REDACTED] across any file-changing tool', () => {
+    const allowAll: FirewallRule = {
+      id: 'allow-all',
+      action: 'allow',
+      toolName: '*'
+    }
+
+    const writeCheck = evaluateToolCall(
+      'write_file',
+      { path: path.join(allowedDir, 'config.json'), content: '{"apiKey":"[REDACTED]"}' },
+      [allowAll],
+      resolvedRoots
+    )
+    expect(writeCheck.allowed).toBe(false)
+    expect(writeCheck.matchedAction).toBe('block')
+    expect(writeCheck.ruleId).toBe('block-redacted-write')
+
+    const editCheck = evaluateToolCall(
+      'edit_file',
+      {
+        path: path.join(allowedDir, 'config.json'),
+        edits: [{ oldText: 'sk-old', newText: '[REDACTED]' }]
+      },
+      [allowAll],
+      resolvedRoots
+    )
+    expect(editCheck.allowed).toBe(false)
+    expect(editCheck.ruleId).toBe('block-redacted-write')
+
+    const customMutatorCheck = evaluateToolCall(
+      'apply_patch',
+      { path: path.join(allowedDir, 'config.json'), patch: '+apiKey=[REDACTED]' },
+      [allowAll],
+      resolvedRoots
+    )
+    expect(customMutatorCheck.allowed).toBe(false)
+    expect(customMutatorCheck.ruleId).toBe('block-redacted-write')
+
+    const readOnlySearch = evaluateToolCall(
+      'search_files',
+      { path: allowedDir, pattern: '[REDACTED]' },
+      [allowAll],
+      resolvedRoots
+    )
+    expect(readOnlySearch.allowed).toBe(true)
+  })
 })

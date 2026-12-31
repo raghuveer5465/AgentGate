@@ -3,7 +3,12 @@ import { join } from 'path'
 import type { DatabaseSync } from 'node:sqlite'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
-import { IPC_CHANNELS, type ToolEventFilter, type UpsertPolicyRuleInput } from '../shared/types'
+import {
+  IPC_CHANNELS,
+  type ApprovalDecisionPayload,
+  type ToolEventFilter,
+  type UpsertPolicyRuleInput
+} from '../shared/types'
 import {
   deletePolicyRule,
   listPolicyRules,
@@ -64,6 +69,17 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.GET_CONNECTION_COUNT, () => {
     return telemetryServer?.getConnectedCount() ?? 0
   })
+
+  ipcMain.handle(IPC_CHANNELS.LIST_PENDING_APPROVALS, () => {
+    return telemetryServer?.listPendingApprovals() ?? []
+  })
+
+  ipcMain.handle(
+    IPC_CHANNELS.SUBMIT_APPROVAL_DECISION,
+    (_event, decision: ApprovalDecisionPayload) => {
+      return telemetryServer?.resolveApproval(decision) ?? false
+    }
+  )
 }
 
 function createWindow(): void {
@@ -104,6 +120,10 @@ app.whenReady().then(async () => {
     onToolEvent: (event) => broadcastToRenderers(IPC_CHANNELS.ON_TOOL_EVENT, event),
     onSessionChange: (session) => broadcastToRenderers(IPC_CHANNELS.ON_SESSION_CHANGE, session),
     onSessionEnded: (sessionId) => broadcastToRenderers(IPC_CHANNELS.ON_SESSION_ENDED, sessionId),
+    onApprovalRequired: (approval) =>
+      broadcastToRenderers(IPC_CHANNELS.ON_APPROVAL_REQUIRED, approval),
+    onApprovalResolved: (approvalId) =>
+      broadcastToRenderers(IPC_CHANNELS.ON_APPROVAL_RESOLVED, approvalId),
     onConnectionCountChange: (count) =>
       broadcastToRenderers(IPC_CHANNELS.ON_CONNECTION_COUNT, count)
   })

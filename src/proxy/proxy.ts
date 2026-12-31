@@ -10,7 +10,11 @@ import {
   type FirewallRule,
   type RuleAction
 } from './rules.ts'
-import { createTelemetryClient } from './telemetry.ts'
+import {
+  DEFAULT_APPROVAL_TIMEOUT_MS,
+  createTelemetryClient,
+  type TelemetryClient
+} from './telemetry.ts'
 import {
   extractRequestId,
   validateClientMessage,
@@ -23,6 +27,7 @@ export interface ProxyOptions {
   args: string[]
   allowedRoots?: string[]
   rules?: FirewallRule[]
+  approvalTimeoutMs?: number
   ipcConfigPath?: string
   disableTelemetry?: boolean
   input?: NodeJS.ReadableStream
@@ -190,6 +195,247 @@ export async function terminateChildProcess(child: ChildProcess): Promise<void> 
   ])
 }
 
+interface PendingRuleMeta {
+  ruleId: string | null
+  matchedAction: RuleAction | null
+  request: unknown
+  redacted: boolean
+}
+
+function forwardApprovedToolCall(
+  child: ChildProcessWithoutNullStreams,
+  id: string | number | null,
+  originalMessage: Record<string, unknown>,
+  toolName: string,
+  forwardedArgs: Record<string, unknown>,
+  ruleMeta: PendingRuleMeta,
+  pendingClientRequests: Map<string | number, PendingClientRequest>,
+  pendingRuleMetadata: Map<string | number, PendingRuleMeta>
+): void {
+  const params = originalMessage.params as Record<string, unknown>
+  const messageToSend = {
+    ...originalMessage,
+    params: {
+      ...params,
+      arguments: forwardedArgs
+    }
+  }
+  if (id !== null) {
+    pendingRuleMetadata.set(id, ruleMeta)
+    pendingClientRequests.set(id, {
+      method: 'tools/call',
+      startedAtMs: performance.now(),
+      toolName,
+      arguments: redactValue(forwardedArgs)
+    })
+  }
+  if (child.stdin.writable) {
+    child.stdin.write(JSON.stringify(messageToSend) + '\n')
+  }
+}
+
+async function handleAskApprovalCall(options: {
+  id: string | number
+  originalMessage: Record<string, unknown>
+  toolName: string
+  originalArgs: Record<string, unknown>
+  redactedArgs: Record<string, unknown>
+  argsRedacted: boolean
+  ruleId: string
+  reason: string
+  approvalTimeoutMs: number
+  sessionId: string
+  rules: FirewallRule[]
+  resolvedRoots: string[]
+  telemetry: TelemetryClient
+  child: ChildProcessWithoutNullStreams
+  output: NodeJS.WritableStream
+  errorOutput: NodeJS.WritableStream
+  pendingClientRequests: Map<string | number, PendingClientRequest>
+  pendingRuleMetadata: Map<string | number, PendingRuleMeta>
+  inFlightApprovals: Set<string | number>
+  heldApprovals: Map<string | number, () => void>
+  cancelledRequestIds: Set<string | number>
+  onApprovalSettled: () => void
+}): Promise<void> {
+  const startedAtMs = performance.now()
+  const approvalId = randomUUID()
+  const createdAt = new Date().toISOString()
+  const expiresAt = new Date(Date.now() + options.approvalTimeoutMs).toISOString()
+  const redactedRequest = {
+    method: 'tools/call',
+    params: {
+      name: options.toolName,
+      arguments: options.redactedArgs
+    }
+  }
+
+  options.inFlightApprovals.add(options.id)
+  options.heldApprovals.set(options.id, () => {
+    options.telemetry.cancelApproval(approvalId)
+  })
+  try {
+    const outcome = await options.telemetry.requestApproval(
+      {
+        approvalId,
+        sessionId: options.sessionId,
+        requestId: options.id,
+        toolName: options.toolName,
+        arguments: options.redactedArgs,
+        hasRedactedArgs: options.argsRedacted,
+        ruleId: options.ruleId,
+        reason: options.reason,
+        createdAt,
+        expiresAt
+      },
+      options.approvalTimeoutMs
+    )
+
+    if (outcome.cancelled || options.cancelledRequestIds.has(options.id)) {
+      const latencyMs = Math.round((performance.now() - startedAtMs) * 100) / 100
+      logStderr(options.errorOutput, 'cancelled_tool_call', {
+        id: options.id,
+        toolName: options.toolName,
+        arguments: options.redactedArgs,
+        ruleId: options.ruleId,
+        reason: outcome.reason
+      })
+      options.telemetry.sendToolEvent({
+        sessionId: options.sessionId,
+        createdAt: new Date().toISOString(),
+        toolName: options.toolName,
+        decision: 'blocked',
+        redacted: options.argsRedacted,
+        ruleId: options.ruleId,
+        matchedAction: 'ask',
+        latencyMs,
+        request: redactedRequest,
+        response: { cancelled: true },
+        errorMessage: redactText(outcome.reason)
+      })
+      return
+    }
+
+    if (!outcome.approved) {
+      const latencyMs = Math.round((performance.now() - startedAtMs) * 100) / 100
+      const errorResponse = createJsonRpcError(options.id, -32001, outcome.reason)
+      logStderr(options.errorOutput, 'blocked_tool_call', {
+        id: options.id,
+        toolName: options.toolName,
+        arguments: options.redactedArgs,
+        ruleId: options.ruleId,
+        matchedAction: 'ask',
+        effectiveAction: 'block',
+        reason: outcome.reason
+      })
+      options.telemetry.sendToolEvent({
+        sessionId: options.sessionId,
+        createdAt: new Date().toISOString(),
+        toolName: options.toolName,
+        decision: 'blocked',
+        redacted: options.argsRedacted,
+        ruleId: options.ruleId,
+        matchedAction: 'ask',
+        latencyMs,
+        request: redactedRequest,
+        response: redactValue(errorResponse),
+        errorMessage: redactText(outcome.reason)
+      })
+      writeProtocolMessage(options.output, errorResponse)
+      return
+    }
+
+    const candidateArgs =
+      outcome.decision === 'edit' && outcome.editedArguments
+        ? outcome.editedArguments
+        : options.originalArgs
+
+    if (outcome.decision === 'edit' && options.argsRedacted) {
+      const blockedReason = 'Blocked: cannot edit arguments containing redacted secrets'
+      const errorResponse = createJsonRpcError(options.id, -32001, blockedReason)
+      writeProtocolMessage(options.output, errorResponse)
+      return
+    }
+
+    const recheck = evaluateToolCall(
+      options.toolName,
+      candidateArgs,
+      options.rules,
+      options.resolvedRoots
+    )
+    if (recheck.matchedAction === 'block' && !recheck.allowed) {
+      const latencyMs = Math.round((performance.now() - startedAtMs) * 100) / 100
+      const errorResponse = createJsonRpcError(options.id, -32001, recheck.reason)
+      const safeCandidateArgs = redactValue(candidateArgs)
+      logStderr(options.errorOutput, 'blocked_tool_call', {
+        id: options.id,
+        toolName: options.toolName,
+        arguments: safeCandidateArgs,
+        ruleId: recheck.ruleId,
+        matchedAction: recheck.matchedAction,
+        effectiveAction: 'block',
+        reason: recheck.reason
+      })
+      options.telemetry.sendToolEvent({
+        sessionId: options.sessionId,
+        createdAt: new Date().toISOString(),
+        toolName: options.toolName,
+        decision: 'blocked',
+        redacted: JSON.stringify(safeCandidateArgs) !== JSON.stringify(candidateArgs),
+        ruleId: recheck.ruleId,
+        matchedAction: recheck.matchedAction,
+        latencyMs,
+        request: {
+          method: 'tools/call',
+          params: {
+            name: options.toolName,
+            arguments: safeCandidateArgs
+          }
+        },
+        response: redactValue(errorResponse),
+        errorMessage: redactText(recheck.reason)
+      })
+      writeProtocolMessage(options.output, errorResponse)
+      return
+    }
+
+    const finalRedactedArgs = redactValue(candidateArgs)
+    const finalArgsRedacted =
+      options.argsRedacted || JSON.stringify(finalRedactedArgs) !== JSON.stringify(candidateArgs)
+
+    if (options.cancelledRequestIds.has(options.id)) {
+      return
+    }
+
+    forwardApprovedToolCall(
+      options.child,
+      options.id,
+      options.originalMessage,
+      options.toolName,
+      candidateArgs,
+      {
+        ruleId: options.ruleId,
+        matchedAction: 'ask',
+        request: {
+          method: 'tools/call',
+          params: {
+            name: options.toolName,
+            arguments: finalRedactedArgs
+          }
+        },
+        redacted: finalArgsRedacted
+      },
+      options.pendingClientRequests,
+      options.pendingRuleMetadata
+    )
+  } finally {
+    options.heldApprovals.delete(options.id)
+    options.cancelledRequestIds.delete(options.id)
+    options.inFlightApprovals.delete(options.id)
+    options.onApprovalSettled()
+  }
+}
+
 export async function startStdioProxy(options: ProxyOptions): Promise<number> {
   const input = options.input ?? process.stdin
   const output = options.output ?? process.stdout
@@ -199,6 +445,7 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
       ? resolveAllowedRoots(options.allowedRoots)
       : deriveAllowedRootsFromArgs(options.args)
   const rules = options.rules ?? DEFAULT_RULES
+  const approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
 
   const child = spawnServerProcess(options.command, options.args)
   const sessionId = randomUUID()
@@ -207,17 +454,23 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
     disabled: options.disableTelemetry
   })
   const pendingClientRequests = new Map<string | number, PendingClientRequest>()
-  const pendingRuleMetadata = new Map<
-    string | number,
-    {
-      ruleId: string | null
-      matchedAction: RuleAction | null
-      request: unknown
-      redacted: boolean
-    }
-  >()
+  const pendingRuleMetadata = new Map<string | number, PendingRuleMeta>()
   const pendingServerRequests = new Map<string | number, string>()
+  const inFlightApprovals = new Set<string | number>()
+  const heldApprovals = new Map<string | number, () => void>()
+  const cancelledRequestIds = new Set<string | number>()
+  let inputEnded = false
   let shuttingDown = false
+
+  const closeChildStdinIfReady = (): void => {
+    if (inputEnded && inFlightApprovals.size === 0 && !shuttingDown) {
+      try {
+        child.stdin.end()
+      } catch {
+        void shutdown()
+      }
+    }
+  }
 
   telemetry.sendSessionStart({
     id: sessionId,
@@ -300,6 +553,33 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
           }
         }
         if (!evaluation.allowed) {
+          if (evaluation.matchedAction === 'ask' && id !== null) {
+            void handleAskApprovalCall({
+              id,
+              originalMessage: validation.message,
+              toolName: params.name,
+              originalArgs: toolArgs,
+              redactedArgs,
+              argsRedacted,
+              ruleId: evaluation.ruleId,
+              reason: evaluation.reason,
+              approvalTimeoutMs,
+              sessionId,
+              rules,
+              resolvedRoots,
+              telemetry,
+              child,
+              output,
+              errorOutput,
+              pendingClientRequests,
+              pendingRuleMetadata,
+              inFlightApprovals,
+              heldApprovals,
+              cancelledRequestIds,
+              onApprovalSettled: closeChildStdinIfReady
+            })
+            return
+          }
           const errorResponse = createJsonRpcError(id, -32001, evaluation.reason)
           logStderr(errorOutput, 'blocked_tool_call', {
             id,
@@ -365,6 +645,22 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
         child.stdin.write(JSON.stringify(forwardedMessage) + '\n')
       }
       return
+    }
+    if (
+      validation.kind === 'notification' &&
+      validation.message.method === 'notifications/cancelled'
+    ) {
+      const cancelParams = validation.message.params as { requestId?: string | number } | undefined
+      const cancelledId = cancelParams?.requestId
+      if (
+        cancelledId !== undefined &&
+        (typeof cancelledId === 'string' || typeof cancelledId === 'number') &&
+        heldApprovals.has(cancelledId)
+      ) {
+        cancelledRequestIds.add(cancelledId)
+        heldApprovals.get(cancelledId)?.()
+        return
+      }
     }
     if (child.stdin.writable) {
       child.stdin.write(JSON.stringify(redactValue(validation.message)) + '\n')
@@ -442,13 +738,8 @@ export async function startStdioProxy(options: ProxyOptions): Promise<number> {
   })
 
   input.on('end', () => {
-    if (!shuttingDown) {
-      try {
-        child.stdin.end()
-      } catch {
-        void shutdown()
-      }
-    }
+    inputEnded = true
+    closeChildStdinIfReady()
   })
 
   return new Promise<number>((resolve) => {

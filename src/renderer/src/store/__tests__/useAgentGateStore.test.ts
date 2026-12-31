@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   AgentGateBridge,
+  ApprovalRequestRecord,
   PolicyRuleRecord,
   SessionRecord,
   ToolEventRecord
@@ -10,6 +11,7 @@ import {
   countEventsByFilter,
   filterEvents,
   formatLatency,
+  getRemainingApprovalSeconds,
   useAgentGateStore
 } from '../useAgentGateStore'
 
@@ -19,11 +21,15 @@ function createMockBridge(): {
   emitSession: (session: SessionRecord) => void
   emitEnded: (sessionId: string) => void
   emitCount: (count: number) => void
+  emitApprovalRequired: (approval: ApprovalRequestRecord) => void
+  emitApprovalResolved: (approvalId: string) => void
 } {
   let eventListener: ((event: ToolEventRecord) => void) | null = null
   let sessionListener: ((session: SessionRecord) => void) | null = null
   let endedListener: ((sessionId: string) => void) | null = null
   let countListener: ((count: number) => void) | null = null
+  let approvalReqListener: ((approval: ApprovalRequestRecord) => void) | null = null
+  let approvalResListener: ((approvalId: string) => void) | null = null
 
   const initialSession: SessionRecord = {
     id: 'sess-1',
@@ -68,6 +74,8 @@ function createMockBridge(): {
     upsertRule: vi.fn(async () => initialRule),
     deleteRule: vi.fn(async () => true),
     getConnectionCount: vi.fn(async () => 1),
+    listPendingApprovals: vi.fn(async () => []),
+    submitApprovalDecision: vi.fn(async () => true),
     onToolEvent: (listener) => {
       eventListener = listener
       return () => {
@@ -91,6 +99,18 @@ function createMockBridge(): {
       return () => {
         countListener = null
       }
+    },
+    onApprovalRequired: (listener) => {
+      approvalReqListener = listener
+      return () => {
+        approvalReqListener = null
+      }
+    },
+    onApprovalResolved: (listener) => {
+      approvalResListener = listener
+      return () => {
+        approvalResListener = null
+      }
     }
   }
 
@@ -99,7 +119,9 @@ function createMockBridge(): {
     emitEvent: (event) => eventListener?.(event),
     emitSession: (session) => sessionListener?.(session),
     emitEnded: (sessionId) => endedListener?.(sessionId),
-    emitCount: (count) => countListener?.(count)
+    emitCount: (count) => countListener?.(count),
+    emitApprovalRequired: (approval) => approvalReqListener?.(approval),
+    emitApprovalResolved: (approvalId) => approvalResListener?.(approvalId)
   }
 }
 
@@ -112,6 +134,7 @@ describe('useAgentGateStore', () => {
       events: [],
       selectedEventId: null,
       rules: [],
+      pendingApprovals: [],
       filterMode: 'all',
       searchQuery: '',
       connectedProxies: 0,
@@ -238,5 +261,59 @@ describe('useAgentGateStore', () => {
       { text: '[REDACTED]', redacted: true },
       { text: ' suffix"', redacted: false }
     ])
+  })
+
+  it('manages pending approval queue, countdown, and decision submission', async () => {
+    const mock = createMockBridge()
+    await useAgentGateStore.getState().loadInitialData(mock.bridge)
+    const unsubscribe = useAgentGateStore.getState().subscribeToUpdates(mock.bridge)
+
+    const approvalOne: ApprovalRequestRecord = {
+      approvalId: 'app-1',
+      sessionId: 'sess-1',
+      requestId: 10,
+      toolName: 'write_file',
+      arguments: { path: 'sandbox/a.txt', content: '[REDACTED]' },
+      hasRedactedArgs: true,
+      ruleId: 'ask-mutating-filesystem-tools',
+      reason: 'Blocked by rule "ask-mutating-filesystem-tools"',
+      createdAt: '2026-12-31T09:00:00.000Z',
+      expiresAt: '2026-12-31T09:00:45.000Z'
+    }
+    const approvalTwo: ApprovalRequestRecord = {
+      ...approvalOne,
+      approvalId: 'app-2',
+      requestId: 11,
+      hasRedactedArgs: false,
+      arguments: { path: 'sandbox/b.txt', content: 'safe' }
+    }
+
+    mock.emitApprovalRequired(approvalOne)
+    mock.emitApprovalRequired(approvalOne)
+    mock.emitApprovalRequired(approvalTwo)
+    expect(useAgentGateStore.getState().pendingApprovals).toHaveLength(2)
+
+    expect(
+      getRemainingApprovalSeconds(
+        '2026-12-31T09:00:45.000Z',
+        new Date('2026-12-31T09:00:30.200Z').getTime()
+      )
+    ).toBe(15)
+
+    const submitted = await useAgentGateStore
+      .getState()
+      .submitApprovalDecision(
+        { approvalId: 'app-1', decision: 'approve', scope: 'once' },
+        mock.bridge
+      )
+    expect(submitted).toBe(true)
+    expect(useAgentGateStore.getState().pendingApprovals.map((a) => a.approvalId)).toEqual([
+      'app-2'
+    ])
+
+    mock.emitApprovalResolved('app-2')
+    expect(useAgentGateStore.getState().pendingApprovals).toHaveLength(0)
+
+    unsubscribe()
   })
 })

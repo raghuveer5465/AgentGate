@@ -4,6 +4,8 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { redactValue } from './redactor.ts'
 
+export const DEFAULT_APPROVAL_TIMEOUT_MS = 45000
+
 export interface TelemetryConfig {
   endpoint: string
   token: string
@@ -31,10 +33,42 @@ export interface ToolEventTelemetryPayload {
   errorMessage: string | null
 }
 
+export interface ApprovalTelemetryRequest {
+  approvalId: string
+  sessionId: string
+  requestId: string | number
+  toolName: string
+  arguments: Record<string, unknown>
+  hasRedactedArgs: boolean
+  ruleId: string
+  reason: string
+  createdAt: string
+  expiresAt: string
+}
+
+export interface ApprovalTelemetryOutcome {
+  approved: boolean
+  decision: 'approve' | 'block' | 'edit'
+  cancelled?: boolean
+  editedArguments?: Record<string, unknown>
+  scope?: 'once' | 'session'
+  reason: string
+}
+
 export interface TelemetryClient {
   sendSessionStart: (session: SessionTelemetryPayload) => void
   sendToolEvent: (event: ToolEventTelemetryPayload) => void
+  requestApproval: (
+    request: ApprovalTelemetryRequest,
+    timeoutMs?: number
+  ) => Promise<ApprovalTelemetryOutcome>
+  cancelApproval: (approvalId: string) => void
   close: (sessionId: string) => Promise<void>
+}
+
+interface PendingApprovalResolver {
+  resolve: (outcome: ApprovalTelemetryOutcome) => void
+  timer: ReturnType<typeof setTimeout>
 }
 
 const MAX_PENDING_LINES = 250
@@ -66,10 +100,19 @@ export function createTelemetryClient(
     disabled?: boolean
   } = {}
 ): TelemetryClient {
+  const disconnectedApproval = (reason: string): Promise<ApprovalTelemetryOutcome> =>
+    Promise.resolve({
+      approved: false,
+      decision: 'block',
+      reason
+    })
+
   if (options.disabled) {
     return {
       sendSessionStart: () => {},
       sendToolEvent: () => {},
+      requestApproval: () => disconnectedApproval('Blocked: AgentGate approval UI is unavailable'),
+      cancelApproval: () => {},
       close: async () => {}
     }
   }
@@ -79,14 +122,31 @@ export function createTelemetryClient(
     return {
       sendSessionStart: () => {},
       sendToolEvent: () => {},
+      requestApproval: () =>
+        disconnectedApproval('Blocked: AgentGate app is closed or not connected'),
+      cancelApproval: () => {},
       close: async () => {}
     }
   }
 
   let state: 'connecting' | 'connected' | 'disconnected' = 'connecting'
   const pendingLines: string[] = []
+  const pendingApprovals = new Map<string, PendingApprovalResolver>()
   let socket: Socket | null = null
   let closed = false
+  let inboundBuffer = ''
+
+  const failAllPendingApprovals = (reason: string): void => {
+    for (const [approvalId, pending] of pendingApprovals.entries()) {
+      clearTimeout(pending.timer)
+      pendingApprovals.delete(approvalId)
+      pending.resolve({
+        approved: false,
+        decision: 'block',
+        reason
+      })
+    }
+  }
 
   const flushPending = (): void => {
     if (!socket || state !== 'connected' || !socket.writable) {
@@ -112,8 +172,64 @@ export function createTelemetryClient(
     }
   }
 
+  const handleServerLine = (line: string): void => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return
+    }
+    const record = parsed as Record<string, unknown>
+    if (record.type !== 'approval_decision' || typeof record.approvalId !== 'string') {
+      return
+    }
+    const pending = pendingApprovals.get(record.approvalId)
+    if (!pending) {
+      return
+    }
+    clearTimeout(pending.timer)
+    pendingApprovals.delete(record.approvalId)
+
+    const decision = record.decision
+    if (decision === 'approve') {
+      pending.resolve({
+        approved: true,
+        decision: 'approve',
+        scope: record.scope === 'session' ? 'session' : 'once',
+        reason: typeof record.reason === 'string' ? record.reason : 'Approved by user'
+      })
+      return
+    }
+
+    if (
+      decision === 'edit' &&
+      typeof record.editedArguments === 'object' &&
+      record.editedArguments !== null &&
+      !Array.isArray(record.editedArguments)
+    ) {
+      pending.resolve({
+        approved: true,
+        decision: 'edit',
+        editedArguments: record.editedArguments as Record<string, unknown>,
+        scope: 'once',
+        reason: typeof record.reason === 'string' ? record.reason : 'Approved with edited arguments'
+      })
+      return
+    }
+
+    pending.resolve({
+      approved: false,
+      decision: 'block',
+      reason: typeof record.reason === 'string' ? record.reason : 'User denied tool call'
+    })
+  }
+
   try {
     socket = connect(config.endpoint)
+    socket.setEncoding('utf8')
     socket.unref()
   } catch {
     state = 'disconnected'
@@ -130,9 +246,22 @@ export function createTelemetryClient(
       flushPending()
     })
 
+    socket.on('data', (chunk: string) => {
+      inboundBuffer += chunk
+      const lines = inboundBuffer.split('\n')
+      inboundBuffer = lines.pop() ?? ''
+      for (const rawLine of lines) {
+        const line = rawLine.replace(/\r$/, '').trim()
+        if (line.length > 0) {
+          handleServerLine(line)
+        }
+      }
+    })
+
     socket.on('error', () => {
       state = 'disconnected'
       pendingLines.length = 0
+      failAllPendingApprovals('Blocked: connection to AgentGate app was lost')
       socket?.destroy()
       socket = null
     })
@@ -140,7 +269,30 @@ export function createTelemetryClient(
     socket.on('close', () => {
       state = 'disconnected'
       pendingLines.length = 0
+      failAllPendingApprovals('Blocked: connection to AgentGate app closed')
       socket = null
+    })
+  }
+
+  const waitForInitialConnect = async (): Promise<void> => {
+    if (state !== 'connecting' || !socket) {
+      return
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 250)
+      timer.unref()
+      socket?.once('connect', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+      socket?.once('error', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+      socket?.once('close', () => {
+        clearTimeout(timer)
+        resolve()
+      })
     })
   }
 
@@ -151,24 +303,62 @@ export function createTelemetryClient(
     sendToolEvent: (event) => {
       enqueueLine({ type: 'tool_event', event })
     },
+    requestApproval: async (request, timeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS) => {
+      if (state === 'connecting') {
+        await waitForInitialConnect()
+      }
+      if (closed || state !== 'connected' || !socket || !socket.writable) {
+        return {
+          approved: false,
+          decision: 'block',
+          reason: 'Blocked: AgentGate app is closed or not connected'
+        }
+      }
+
+      return new Promise<ApprovalTelemetryOutcome>((resolve) => {
+        const timer = setTimeout(() => {
+          pendingApprovals.delete(request.approvalId)
+          if (state === 'connected' && socket && socket.writable) {
+            enqueueLine({ type: 'approval_expired', approvalId: request.approvalId })
+          }
+          resolve({
+            approved: false,
+            decision: 'block',
+            reason: `Blocked: approval timed out after ${Math.round(timeoutMs / 1000)}s`
+          })
+        }, timeoutMs)
+        timer.unref()
+
+        pendingApprovals.set(request.approvalId, { resolve, timer })
+        enqueueLine({ type: 'approval_required', approval: request })
+      })
+    },
+    cancelApproval: (approvalId) => {
+      const pending = pendingApprovals.get(approvalId)
+      if (!pending) {
+        return
+      }
+      clearTimeout(pending.timer)
+      pendingApprovals.delete(approvalId)
+      if (state === 'connected' && socket && socket.writable) {
+        enqueueLine({ type: 'approval_expired', approvalId })
+      }
+      pending.resolve({
+        approved: false,
+        decision: 'block',
+        cancelled: true,
+        reason: 'Cancelled: client cancelled request while awaiting approval'
+      })
+    },
     close: async (sessionId) => {
       if (closed) {
         return
       }
       if (state === 'connecting' && socket) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 150)
-          timer.unref()
-          socket?.once('connect', () => {
-            clearTimeout(timer)
-            resolve()
-          })
-          socket?.once('error', () => {
-            clearTimeout(timer)
-            resolve()
-          })
-        })
+        await waitForInitialConnect()
       }
+
+      failAllPendingApprovals('Blocked: proxy session closed')
 
       if (state === 'connected' && socket && socket.writable) {
         enqueueLine({
