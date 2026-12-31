@@ -45,6 +45,10 @@ function ApprovalDialogContent({
       setEditError('Edited arguments must be a JSON object.')
       return
     }
+    if (JSON.stringify(parsed).includes('[REDACTED]')) {
+      setEditError('Edited arguments cannot contain [REDACTED] placeholders.')
+      return
+    }
     setEditError(null)
     void submitApprovalDecision({
       approvalId: approval.approvalId,

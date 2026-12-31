@@ -321,6 +321,11 @@ export async function startTelemetryServer(
     if (!entry) {
       return false
     }
+    if (decision.decision === 'edit') {
+      if (entry.approval.hasRedactedArgs || !isRecord(decision.editedArguments)) {
+        return false
+      }
+    }
     pendingApprovals.delete(decision.approvalId)
     if (entry.socket.writable && !entry.socket.destroyed) {
       entry.socket.write(

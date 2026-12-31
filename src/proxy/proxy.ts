@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
+import { CallToolRequestSchema } from '@modelcontextprotocol/core'
 import { redactText, redactValue } from './redactor.ts'
 import {
   DEFAULT_RULES,
@@ -350,10 +351,72 @@ async function handleAskApprovalCall(options: {
         ? outcome.editedArguments
         : options.originalArgs
 
-    if (outcome.decision === 'edit' && options.argsRedacted) {
-      const blockedReason = 'Blocked: cannot edit arguments containing redacted secrets'
-      const errorResponse = createJsonRpcError(options.id, -32001, blockedReason)
+    const recordBlockedOutcome = (
+      ruleId: string,
+      matchedAction: RuleAction,
+      reason: string,
+      argsForLog: Record<string, unknown>
+    ): void => {
+      const latencyMs = Math.round((performance.now() - startedAtMs) * 100) / 100
+      const errorResponse = createJsonRpcError(options.id, -32001, reason)
+      const safeArgs = redactValue(argsForLog)
+      logStderr(options.errorOutput, 'blocked_tool_call', {
+        id: options.id,
+        toolName: options.toolName,
+        arguments: safeArgs,
+        ruleId,
+        matchedAction,
+        effectiveAction: 'block',
+        reason
+      })
+      options.telemetry.sendToolEvent({
+        sessionId: options.sessionId,
+        createdAt: new Date().toISOString(),
+        toolName: options.toolName,
+        decision: 'blocked',
+        redacted: options.argsRedacted || JSON.stringify(safeArgs) !== JSON.stringify(argsForLog),
+        ruleId,
+        matchedAction,
+        latencyMs,
+        request: {
+          method: 'tools/call',
+          params: {
+            name: options.toolName,
+            arguments: safeArgs
+          }
+        },
+        response: redactValue(errorResponse),
+        errorMessage: redactText(reason)
+      })
       writeProtocolMessage(options.output, errorResponse)
+    }
+
+    if (outcome.decision === 'edit' && options.argsRedacted) {
+      recordBlockedOutcome(
+        options.ruleId,
+        'block',
+        'Blocked: cannot edit arguments containing redacted secrets',
+        options.redactedArgs
+      )
+      return
+    }
+
+    const schemaCheck = CallToolRequestSchema.safeParse({
+      jsonrpc: '2.0',
+      id: options.id,
+      method: 'tools/call',
+      params: {
+        name: options.toolName,
+        arguments: candidateArgs
+      }
+    })
+    if (!schemaCheck.success) {
+      recordBlockedOutcome(
+        'invalid-edited-arguments',
+        'block',
+        'Blocked: edited arguments failed MCP tools/call schema validation',
+        candidateArgs
+      )
       return
     }
 
@@ -363,39 +426,8 @@ async function handleAskApprovalCall(options: {
       options.rules,
       options.resolvedRoots
     )
-    if (recheck.matchedAction === 'block' && !recheck.allowed) {
-      const latencyMs = Math.round((performance.now() - startedAtMs) * 100) / 100
-      const errorResponse = createJsonRpcError(options.id, -32001, recheck.reason)
-      const safeCandidateArgs = redactValue(candidateArgs)
-      logStderr(options.errorOutput, 'blocked_tool_call', {
-        id: options.id,
-        toolName: options.toolName,
-        arguments: safeCandidateArgs,
-        ruleId: recheck.ruleId,
-        matchedAction: recheck.matchedAction,
-        effectiveAction: 'block',
-        reason: recheck.reason
-      })
-      options.telemetry.sendToolEvent({
-        sessionId: options.sessionId,
-        createdAt: new Date().toISOString(),
-        toolName: options.toolName,
-        decision: 'blocked',
-        redacted: JSON.stringify(safeCandidateArgs) !== JSON.stringify(candidateArgs),
-        ruleId: recheck.ruleId,
-        matchedAction: recheck.matchedAction,
-        latencyMs,
-        request: {
-          method: 'tools/call',
-          params: {
-            name: options.toolName,
-            arguments: safeCandidateArgs
-          }
-        },
-        response: redactValue(errorResponse),
-        errorMessage: redactText(recheck.reason)
-      })
-      writeProtocolMessage(options.output, errorResponse)
+    if (!recheck.allowed && recheck.matchedAction !== 'ask') {
+      recordBlockedOutcome(recheck.ruleId, recheck.matchedAction, recheck.reason, candidateArgs)
       return
     }
 

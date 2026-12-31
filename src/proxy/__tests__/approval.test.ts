@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -406,5 +406,220 @@ describe('ask approval hold, timeout, and disconnect behavior', () => {
     expect(exitCode).toBe(0)
     expect(existsSync(targetFile)).toBe(false)
     expect(streams.responses.some((msg) => msg.id === 6)).toBe(false)
+  }, 15000)
+
+  it('returns clear user-denied error on Block and validates/re-checks Edit payloads', async () => {
+    const approvals: ApprovalRequestRecord[] = []
+    await server.close()
+    server = await startTelemetryServer(db, {
+      endpoint: getTestEndpoint('edit-block'),
+      configPath: path.join(tempDir, 'ipc.json'),
+      onApprovalRequired: (approval) => approvals.push(approval)
+    })
+
+    const streams = createProxyStreams()
+    const proxyPromise = startStdioProxy({
+      command: process.execPath,
+      args: [
+        path.resolve('node_modules', '@modelcontextprotocol/server-filesystem', 'dist', 'index.js'),
+        sandboxDir
+      ],
+      allowedRoots: [sandboxDir],
+      rules: DEFAULT_RULES,
+      ipcConfigPath: server.configPath,
+      approvalTimeoutMs: 10000,
+      input: streams.input,
+      output: streams.output,
+      errorOutput: streams.errorOutput
+    })
+
+    const initReq = JSON.parse(
+      readFileSync(path.resolve('samples', 'initialize.request.json'), 'utf8')
+    )
+    const deniedFile = path.join(sandboxDir, 'denied.txt')
+    const draftFile = path.join(sandboxDir, 'draft.txt')
+    const editedFile = path.join(sandboxDir, 'edited.txt')
+    const envFile = path.join(sandboxDir, '.env')
+    writeFileSync(envFile, 'SECRET=original')
+
+    streams.input.write(JSON.stringify(initReq) + '\n')
+    await waitFor(() => streams.responses.some((msg) => msg.id === 1))
+    streams.input.write(
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'
+    )
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'write_file', arguments: { path: deniedFile, content: 'deny' } }
+      }) + '\n'
+    )
+    await waitFor(() => approvals.length === 1)
+    expect(
+      server.resolveApproval({
+        approvalId: approvals[0].approvalId,
+        decision: 'block',
+        reason: 'User denied tool call "write_file"'
+      })
+    ).toBe(true)
+    await waitFor(() => streams.responses.some((msg) => msg.id === 10))
+    const blockResp = streams.responses.find((msg) => msg.id === 10) as {
+      error?: { code: number; message: string }
+    }
+    expect(blockResp.error?.code).toBe(-32001)
+    expect(blockResp.error?.message).toContain('User denied')
+    expect(existsSync(deniedFile)).toBe(false)
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'write_file', arguments: { path: draftFile, content: 'initial' } }
+      }) + '\n'
+    )
+    await waitFor(() => approvals.length === 2)
+    expect(approvals[1].hasRedactedArgs).toBe(false)
+    expect(
+      server.resolveApproval({
+        approvalId: approvals[1].approvalId,
+        decision: 'edit',
+        editedArguments: { path: editedFile, content: 'edited content' }
+      })
+    ).toBe(true)
+    await waitFor(() => streams.responses.some((msg) => msg.id === 11))
+    expect(existsSync(draftFile)).toBe(false)
+    expect(readFileSync(editedFile, 'utf8')).toBe('edited content')
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: { name: 'write_file', arguments: { path: draftFile, content: 'initial' } }
+      }) + '\n'
+    )
+    await waitFor(() => approvals.length === 3)
+    expect(
+      server.resolveApproval({
+        approvalId: approvals[2].approvalId,
+        decision: 'edit',
+        editedArguments: { path: envFile, content: 'overwritten' }
+      })
+    ).toBe(true)
+    await waitFor(() => streams.responses.some((msg) => msg.id === 12))
+    const envEditResp = streams.responses.find((msg) => msg.id === 12) as {
+      error?: { code: number; message: string }
+    }
+    expect(envEditResp.error?.code).toBe(-32001)
+    expect(readFileSync(envFile, 'utf8')).toBe('SECRET=original')
+
+    streams.input.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'tools/call',
+        params: {
+          name: 'write_file',
+          arguments: { path: draftFile, content: 'apiKey=sk-secret-1234567890' }
+        }
+      }) + '\n'
+    )
+    await waitFor(() => approvals.length === 4)
+    expect(approvals[3].hasRedactedArgs).toBe(true)
+    expect(
+      server.resolveApproval({
+        approvalId: approvals[3].approvalId,
+        decision: 'edit',
+        editedArguments: { path: draftFile, content: 'something else' }
+      })
+    ).toBe(false)
+    expect(
+      server.resolveApproval({
+        approvalId: approvals[3].approvalId,
+        decision: 'block',
+        reason: 'User denied tool call "write_file"'
+      })
+    ).toBe(true)
+    await waitFor(() => streams.responses.some((msg) => msg.id === 13))
+
+    streams.input.end()
+    expect(await proxyPromise).toBe(0)
+  }, 15000)
+
+  it('re-checks path containment right before forwarding an approved call', async () => {
+    const approvals: ApprovalRequestRecord[] = []
+    await server.close()
+    server = await startTelemetryServer(db, {
+      endpoint: getTestEndpoint('recheck'),
+      configPath: path.join(tempDir, 'ipc.json'),
+      onApprovalRequired: (approval) => approvals.push(approval)
+    })
+
+    const outsideDir = mkdtempSync(path.join(tmpdir(), 'agentgate-outside-'))
+    const linkDir = path.join(sandboxDir, 'late-link')
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+
+    try {
+      const streams = createProxyStreams()
+      const proxyPromise = startStdioProxy({
+        command: process.execPath,
+        args: [
+          path.resolve(
+            'node_modules',
+            '@modelcontextprotocol/server-filesystem',
+            'dist',
+            'index.js'
+          ),
+          sandboxDir
+        ],
+        allowedRoots: [sandboxDir],
+        rules: DEFAULT_RULES,
+        ipcConfigPath: server.configPath,
+        approvalTimeoutMs: 10000,
+        input: streams.input,
+        output: streams.output,
+        errorOutput: streams.errorOutput
+      })
+
+      const initReq = JSON.parse(
+        readFileSync(path.resolve('samples', 'initialize.request.json'), 'utf8')
+      )
+      const targetInsideLink = path.join(linkDir, 'escaped.txt')
+
+      streams.input.write(JSON.stringify(initReq) + '\n')
+      await waitFor(() => streams.responses.some((msg) => msg.id === 1))
+      streams.input.write(
+        JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'
+      )
+      streams.input.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 14,
+          method: 'tools/call',
+          params: { name: 'write_file', arguments: { path: targetInsideLink, content: 'escaped' } }
+        }) + '\n'
+      )
+
+      await waitFor(() => approvals.length === 1)
+      symlinkSync(outsideDir, linkDir, linkType)
+      expect(
+        server.resolveApproval({ approvalId: approvals[0].approvalId, decision: 'approve' })
+      ).toBe(true)
+
+      await waitFor(() => streams.responses.some((msg) => msg.id === 14))
+      const recheckResp = streams.responses.find((msg) => msg.id === 14) as {
+        error?: { code: number; message: string }
+      }
+      expect(recheckResp.error?.code).toBe(-32001)
+      expect(existsSync(path.join(outsideDir, 'escaped.txt'))).toBe(false)
+
+      streams.input.end()
+      expect(await proxyPromise).toBe(0)
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true })
+    }
   }, 15000)
 })
